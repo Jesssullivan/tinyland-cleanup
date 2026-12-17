@@ -615,6 +615,11 @@ func TestRetentionRemoteAllowanceKeepsEveryOtherRule(t *testing.T) {
 		{"keep marker", "pytest-of-jess/pytest-1/t0/repo", "holds keep marker", func(t *testing.T, repo string) {
 			retAppend(t, filepath.Join(repo, ".tinyland-keep"), "")
 		}},
+		{"core.worktree on the section line", "pytest-of-jess/pytest-1/t0/repo", "core.worktree", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "config"), "[core] worktree = /elsewhere\n")
+		}},
+		{"repository is the run folder", "pytest-of-jess/pytest-1", "not under a fixture parent", func(*testing.T, string) {}},
+		{"not a run number", "pytest-of-jess/pytest-1x/t0/repo", "not under a fixture parent", func(*testing.T, string) {}},
 		{"no numbered pytest run", "work/pytest-of-docs/checkout", "not under a fixture parent", func(*testing.T, string) {}},
 		{"named folder without a run", "pytest-of-docs/work/checkout", "not under a fixture parent", func(*testing.T, string) {}},
 	} {
@@ -674,6 +679,29 @@ func TestRetentionKeepsTheTreeOfAnIdleDevelopShell(t *testing.T) {
 				t.Fatalf("tree present=%t, want %t", pathExists(dir), tc.keep)
 			}
 		})
+	}
+}
+
+func TestRetentionKeepsTreesWhenGCRootsAreUnreadable(t *testing.T) {
+	f := newRetFixture(t)
+	f.cfg.Retention.TmpAgents.Delete = true
+	// A file where the folder should be gives an error other than "missing".
+	f.plugin.gcrootsDir = filepath.Join(t.TempDir(), "auto")
+	f.file(f.plugin.gcrootsDir, 1)
+	dir := filepath.Join(f.root, "nix-shell.root")
+	f.file(filepath.Join(dir, "x"), 1)
+	if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, "GC roots unreadable") {
+		t.Fatalf("tree not kept: %+v", tg)
+	}
+}
+
+func TestRetentionKeepsARemoteAfterAnotherSection(t *testing.T) {
+	git := gitOrSkip(t)
+	f := newRetFixture(t)
+	dir, repo := f.fixtureRepo(git, "nix-shell.fix07", "pytest-of-jess/pytest-1/t0/repo")
+	retAppend(t, filepath.Join(repo, ".git", "config"), "[core][remote \"origin\"]url = /elsewhere\n")
+	if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, "a remote is configured") {
+		t.Fatalf("tree not kept: %+v", tg)
 	}
 }
 

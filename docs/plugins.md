@@ -218,9 +218,12 @@ immediately before removal:
   A `.git` file, a remote, a repository anywhere else, or an empty
   `fixture_repo_parents` keeps the tree. `tmp_agents.fixture_repos_with_remote`
   (default false, operator ruling TIN-5770 2026-12-17) lifts only the remote
-  rule, and only inside a numbered run (`pytest-of-*/pytest-N/`). It needs
-  `max_age` of at least 24h, and the pressure pass ignores it. A clone made
-  elsewhere with `git clone --shared` from a fixture is not detected;
+  rule. With it on, every fixture, with a remote or not, must sit in a
+  numbered run (`pytest-of-*/pytest-N/`). It needs `max_age` of at least 24h,
+  and the pressure pass ignores it. A fixture with `core.worktree` or a
+  `config.worktree` file is kept. Two users of a fixture elsewhere are not
+  detected: a `git clone --shared` from it, and a work tree made with
+  `git init --separate-git-dir` into it;
 - `tmp_agents` only: it holds a Nix GC root link, or it may be the TMPDIR of
   an idle interactive `nix develop` shell;
 - it holds a `.tinyland-keep` file;

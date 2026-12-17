@@ -664,12 +664,13 @@ var (
 //     allowRemote is set (fixture_repos_with_remote, operator ruling TIN-5770
 //     2026-12-17), read directly;
 //   - no linked work trees (.git/worktrees), no commondir, no
-//     config.worktree and no core.worktree (the work tree is elsewhere);
+//     config.worktree and no core.worktree;
 //   - with allowRemote, inside a numbered pytest run (pytest-of-*/pytest-N/),
 //     so a checkout that only sits below such a name is kept.
 //
-// A repository elsewhere that borrows objects from a fixture (git clone
-// --shared) is not visible from here.
+// Two users elsewhere are not visible from here: a clone that borrows objects
+// (git clone --shared), and a work tree made with --separate-git-dir, which
+// writes no core.worktree.
 func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string, allowRemote bool) string {
 	if len(parents) == 0 {
 		return "fixture repositories are not allowed"
