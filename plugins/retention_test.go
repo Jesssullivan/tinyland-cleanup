@@ -562,6 +562,164 @@ func TestRetentionKeepsFixtureRepoWithRemote(t *testing.T) {
 	}
 }
 
+func TestRetentionRemovesFixtureRepoWithRemoteWhenAllowed(t *testing.T) {
+	git := gitOrSkip(t)
+	f := newRetFixture(t)
+	f.cfg.Retention.TmpAgents.Delete = true
+	f.cfg.Retention.TmpAgents.FixtureReposWithRemote = true
+	dir, repo := f.fixtureRepo(git, "nix-shell.rem01", "pytest-of-jess/pytest-7/test_push_0/repo")
+	retGit(t, git, repo, "remote", "add", "origin", "https://example.invalid/owner/repo.git")
+	tg := retTarget(t, f.plan(), dir)
+	if tg.Protected || !strings.Contains(tg.Reason, "remotes allowed") {
+		t.Fatalf("fixture repo with a remote not eligible: %+v", tg)
+	}
+	f.cleanup()
+	if pathExists(dir) {
+		t.Fatal("stale tree with a remote-naming fixture repo was not removed")
+	}
+}
+
+func TestRetentionRemoteAllowanceKeepsEveryOtherRule(t *testing.T) {
+	git := gitOrSkip(t)
+	for _, tc := range []struct {
+		name, rel, want string
+		setup           func(t *testing.T, repo string)
+	}{
+		{"outside a fixture parent", "scratch/checkout", "not under a fixture parent", func(*testing.T, string) {}},
+		{"at the parent itself", "pytest-of-jess", "not under a fixture parent", func(*testing.T, string) {}},
+		{"linked work tree", "pytest-of-jess/pytest-1/t0/repo", "linked work trees", func(t *testing.T, repo string) {
+			retGit(t, git, repo, "add", "receipt.json")
+			retGit(t, git, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x")
+			retGit(t, git, repo, "worktree", "add", "-q", filepath.Join(t.TempDir(), "elsewhere"))
+		}},
+		{"include", "pytest-of-jess/pytest-1/t0/repo", "includes another file", func(t *testing.T, repo string) {
+			retGit(t, git, repo, "config", "include.path", "/elsewhere")
+		}},
+		{"include after another section", "pytest-of-jess/pytest-1/t0/repo", "includes another file", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "config"), "[core][include]path = /elsewhere\n")
+		}},
+		{"core.worktree", "pytest-of-jess/pytest-1/t0/repo", "core.worktree", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "config"), "[core]\n\tworktree = /elsewhere\n")
+		}},
+		{"config.worktree", "pytest-of-jess/pytest-1/t0/repo", "config.worktree", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "config.worktree"), "[core]\n")
+		}},
+		{"commondir", "pytest-of-jess/pytest-1/t0/repo", "commondir", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "commondir"), "/elsewhere\n")
+		}},
+		{"unreadable config", "pytest-of-jess/pytest-1/t0/repo", "config unreadable", func(t *testing.T, repo string) {
+			if err := os.Remove(filepath.Join(repo, ".git", "config")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"keep marker", "pytest-of-jess/pytest-1/t0/repo", "holds keep marker", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".tinyland-keep"), "")
+		}},
+		{"core.worktree on the section line", "pytest-of-jess/pytest-1/t0/repo", "core.worktree", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "config"), "[core] worktree = /elsewhere\n")
+		}},
+		{"repository is the run folder", "pytest-of-jess/pytest-1", "not under a fixture parent", func(*testing.T, string) {}},
+		{"not a run number", "pytest-of-jess/pytest-1x/t0/repo", "not under a fixture parent", func(*testing.T, string) {}},
+		{"no numbered pytest run", "work/pytest-of-docs/checkout", "not under a fixture parent", func(*testing.T, string) {}},
+		{"named folder without a run", "pytest-of-docs/work/checkout", "not under a fixture parent", func(*testing.T, string) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetFixture(t)
+			f.cfg.Retention.TmpAgents.Delete = true
+			f.cfg.Retention.TmpAgents.FixtureReposWithRemote = true
+			dir, repo := f.fixtureRepo(git, "nix-shell.rem02", tc.rel)
+			retGit(t, git, repo, "remote", "add", "origin", "https://example.invalid/owner/repo.git")
+			tc.setup(t, repo)
+			if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, tc.want) {
+				t.Fatalf("want a keep for %q: %+v", tc.want, tg)
+			}
+			f.cleanup()
+			if !pathExists(repo) {
+				t.Fatal("repository removed")
+			}
+		})
+	}
+}
+
+func retAppend(t *testing.T, path, text string) {
+	t.Helper()
+	fh, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.WriteString(text); err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An idle nix develop shell shows only its rc file, never its TMPDIR.
+func TestRetentionKeepsTheTreeOfAnIdleDevelopShell(t *testing.T) {
+	git := gitOrSkip(t)
+	for _, tc := range []struct {
+		name  string
+		start time.Time
+		keep  bool
+	}{
+		{"shell started before the tree", time.Now().Add(-time.Hour), true},
+		{"start time unknown", time.Time{}, true},
+		{"shell started after the tree", time.Now().Add(time.Hour), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetFixture(t)
+			f.cfg.Retention.TmpAgents.Delete = true
+			f.cfg.Retention.TmpAgents.FixtureReposWithRemote = true
+			dir, repo := f.fixtureRepo(git, "nix-shell.idle", "pytest-of-jess/pytest-1/t0/repo")
+			retGit(t, git, repo, "remote", "add", "origin", "https://example.invalid/owner/repo.git")
+			f.procs = []bbProc{{pid: 77, cmdline: "bash --rcfile " + filepath.Join(f.root, "nix-shell.rcAbC"), start: tc.start}}
+			f.cleanup()
+			if pathExists(dir) != tc.keep {
+				t.Fatalf("tree present=%t, want %t", pathExists(dir), tc.keep)
+			}
+		})
+	}
+}
+
+func TestRetentionKeepsTreesWhenGCRootsAreUnreadable(t *testing.T) {
+	f := newRetFixture(t)
+	f.cfg.Retention.TmpAgents.Delete = true
+	// A file where the folder should be gives an error other than "missing".
+	f.plugin.gcrootsDir = filepath.Join(t.TempDir(), "auto")
+	f.file(f.plugin.gcrootsDir, 1)
+	dir := filepath.Join(f.root, "nix-shell.root")
+	f.file(filepath.Join(dir, "x"), 1)
+	if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, "GC roots unreadable") {
+		t.Fatalf("tree not kept: %+v", tg)
+	}
+}
+
+func TestRetentionKeepsARemoteAfterAnotherSection(t *testing.T) {
+	git := gitOrSkip(t)
+	f := newRetFixture(t)
+	dir, repo := f.fixtureRepo(git, "nix-shell.fix07", "pytest-of-jess/pytest-1/t0/repo")
+	retAppend(t, filepath.Join(repo, ".git", "config"), "[core][remote \"origin\"]url = /elsewhere\n")
+	if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, "a remote is configured") {
+		t.Fatalf("tree not kept: %+v", tg)
+	}
+}
+
+func TestRetentionKeepsATreeThatHoldsAGCRootLink(t *testing.T) {
+	f := newRetFixture(t)
+	f.cfg.Retention.TmpAgents.Delete = true
+	f.plugin.gcrootsDir = t.TempDir()
+	dir := filepath.Join(f.root, "nix-shell.root")
+	f.file(filepath.Join(dir, "result"), 1)
+	if err := os.Symlink(filepath.Join(dir, "result"), filepath.Join(f.plugin.gcrootsDir, "abc")); err != nil {
+		t.Fatal(err)
+	}
+	f.cleanup()
+	if !pathExists(dir) {
+		t.Fatal("tree with a Nix GC root link removed")
+	}
+}
+
 func TestRetentionKeepsGitOutsideFixtureParents(t *testing.T) {
 	git := gitOrSkip(t)
 	for _, tc := range []struct{ name, rel string }{

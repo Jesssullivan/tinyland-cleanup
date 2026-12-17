@@ -46,6 +46,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -214,6 +215,8 @@ func (p *RetentionPlugin) activityOptions(cfg *config.Config, roots []string) bb
 		OKComms:     cfg.Retention.UninspectableOKComms,
 		Within:      within,
 		EnvVars:     retentionEnvVars,
+		// tmpTreeHold compares them with the age of a nix-shell.* tree.
+		StartTimes: cfg.Retention.TmpAgents.Enabled,
 	}
 }
 
@@ -453,7 +456,7 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 	if c.rule == retentionRuleTmpAgents {
 		fixtureParents = cfg.Retention.TmpAgents.FixtureRepoParents
 	}
-	stats, why := p.walkTree(ctx, path, uint64(st.Dev), walkLimit, fixtureParents)
+	stats, why := p.walkTree(ctx, path, uint64(st.Dev), walkLimit, fixtureParents, cfg.Retention.TmpAgents.FixtureReposWithRemote)
 	target.Bytes = stats.allocated
 	if stats.apparent != stats.allocated {
 		target.LogicalBytes = stats.apparent
@@ -486,10 +489,22 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 		return target
 	}
 
+	if c.rule == retentionRuleTmpAgents {
+		if why := p.tmpTreeHold(c, activity); why != "" {
+			target.Active = true
+			target.Reason = why
+			return target
+		}
+	}
+
 	target.Protected = false
 	reason := fmt.Sprintf("newest change %s is older than %s with no live reference", stats.newest.UTC().Format(time.RFC3339), formatDevArtifactAge(c.maxAge))
 	if stats.fixtureRepos > 0 {
-		reason += fmt.Sprintf("; holds %d remote-less fixture repo(s)", stats.fixtureRepos)
+		kind := "remote-less fixture repo(s)"
+		if c.rule == retentionRuleTmpAgents && cfg.Retention.TmpAgents.FixtureReposWithRemote {
+			kind = "fixture repo(s), remotes allowed"
+		}
+		reason += fmt.Sprintf("; holds %d %s", stats.fixtureRepos, kind)
 	}
 	if deleteFlag {
 		target.Action = "delete"
@@ -499,6 +514,34 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 		target.Reason = "would remove (report only; set retention." + c.rule + ".delete): " + reason
 	}
 	return target
+}
+
+// tmpTreeHold returns why a tree may be in use although no process refers to
+// it: a Nix GC root link inside, or an idle interactive nix develop shell,
+// whose TMPDIR the process table does not show (see retentionShells).
+func (p *RetentionPlugin) tmpTreeHold(c retentionCandidate, activity *bbActivity) string {
+	e := tempScanRoot{name: filepath.Base(c.path), path: c.path, info: c.info}
+	if why := pressureShells(activity, c.root).holds(c.root, e); why != "" {
+		return why
+	}
+	roots, err := readAutoGCRoots(p.gcrootsAutoDir())
+	if err != nil {
+		return "Nix GC roots unreadable: " + err.Error()
+	}
+	return gcRootInside(roots, c.path)
+}
+
+// gcRootInside names a Nix GC root link at or below path. Nix records the
+// target as given or from getcwd(), so a root reached through a link (Darwin
+// /tmp, /var/folders) is matched both ways.
+func gcRootInside(roots []string, path string) string {
+	real := resolvedOrSelf(path)
+	for _, g := range roots {
+		if g == path || bbUnder(g, path) || g == real || bbUnder(g, real) {
+			return "holds a Nix GC root link " + g
+		}
+	}
+	return ""
 }
 
 func retentionTargetType(rule string) string {
@@ -535,7 +578,7 @@ type retentionTreeStats struct {
 	allocated int64
 	apparent  int64
 	entries   int
-	// fixtureRepos counts the remote-less fixture repositories inside.
+	// fixtureRepos counts the fixture repositories inside.
 	fixtureRepos int
 }
 
@@ -544,7 +587,7 @@ type retentionTreeStats struct {
 //
 // A .git keeps the tree unless it is a fixture repository (see
 // retentionFixtureRepo) and fixtureParents is not empty.
-func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64, limit int, fixtureParents []string) (retentionTreeStats, string) {
+func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64, limit int, fixtureParents []string, allowRemote bool) (retentionTreeStats, string) {
 	var stats retentionTreeStats
 	now := p.clock()
 	err := filepath.WalkDir(path, func(walked string, d fs.DirEntry, walkErr error) error {
@@ -558,8 +601,11 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 		if limit > 0 && stats.entries > limit {
 			return fmt.Errorf("walk bound %d exceeded", limit)
 		}
+		if walked != path && d.Name() == config.RetentionKeepMarker {
+			return errors.New("holds keep marker " + d.Name())
+		}
 		if d.Name() == ".git" {
-			if why := retentionFixtureRepo(path, walked, d, fixtureParents); why != "" {
+			if why := retentionFixtureRepo(path, walked, d, fixtureParents, allowRemote); why != "" {
 				return errors.New("contains a Git repository (.git): Git custody (" + why + ")")
 			}
 			stats.fixtureRepos++
@@ -597,6 +643,13 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 	return stats, ""
 }
 
+var (
+	// pytestRunDir is the numbered run directory pytest makes.
+	pytestRunDir = regexp.MustCompile(`^pytest-[0-9]+$`)
+	// coreWorktreeLine is a core.worktree setting, lower-cased.
+	coreWorktreeLine = regexp.MustCompile(`(^|\])\s*worktree\s*=`)
+)
+
 // retentionFixtureRepo decides whether one .git inside a stale tmp_agents
 // tree is a test fixture repository that may go with the tree (operator
 // ruling TIN-7495 2026-10-29, "Allow removing remote-less fixture repos").
@@ -607,9 +660,18 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 //     elsewhere, so it is never a fixture);
 //   - below a path element of the tree that matches a fixture parent glob
 //     (default pytest-of-*, the pytest basetemp root);
-//   - a config with no [remote] and no [include] section, read directly;
-//   - no linked work trees (.git/worktrees) and no commondir.
-func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string) string {
+//   - a config with no [include] section, and no [remote] section unless
+//     allowRemote is set (fixture_repos_with_remote, operator ruling TIN-5770
+//     2026-12-17), read directly;
+//   - no linked work trees (.git/worktrees), no commondir, no
+//     config.worktree and no core.worktree;
+//   - with allowRemote, inside a numbered pytest run (pytest-of-*/pytest-N/),
+//     so a checkout that only sits below such a name is kept.
+//
+// Two users elsewhere are not visible from here: a clone that borrows objects
+// (git clone --shared), and a work tree made with --separate-git-dir, which
+// writes no core.worktree.
+func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string, allowRemote bool) string {
 	if len(parents) == 0 {
 		return "fixture repositories are not allowed"
 	}
@@ -622,8 +684,11 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string)
 	}
 	under := false
 	elems := strings.Split(rel, string(os.PathSeparator))
-	for _, e := range elems[:len(elems)-1] {
-		if retentionNameMatches(e, parents) {
+	for i, e := range elems[:len(elems)-1] {
+		if !retentionNameMatches(e, parents) {
+			continue
+		}
+		if !allowRemote || (i+2 < len(elems) && pytestRunDir.MatchString(elems[i+1])) {
 			under = true
 			break
 		}
@@ -637,12 +702,22 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string)
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		l := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(l, "[remote") {
+		if strings.HasPrefix(l, "#") || strings.HasPrefix(l, ";") {
+			continue
+		}
+		// Git allows several sections on one line, so look past its start.
+		if !allowRemote && strings.Contains(l, "[remote") {
 			return "a remote is configured"
 		}
-		if strings.HasPrefix(l, "[include") {
+		if strings.Contains(l, "[include") {
 			return "config includes another file"
 		}
+		if coreWorktreeLine.MatchString(l) {
+			return "work tree is elsewhere (core.worktree)"
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(gitPath, "config.worktree")); err == nil {
+		return "has a config.worktree"
 	}
 	if _, err := os.Lstat(filepath.Join(gitPath, "commondir")); err == nil {
 		return "linked work tree (commondir)"

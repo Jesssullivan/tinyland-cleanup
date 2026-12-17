@@ -70,6 +70,11 @@ type RetentionTmpAgentsConfig struct {
 	// work trees is a test fixture that may go with its stale tree
 	// (operator ruling TIN-7495 2026-10-29). Empty keeps every .git.
 	FixtureRepoParents []string `yaml:"fixture_repo_parents"`
+	// FixtureReposWithRemote lets a fixture repository go with its stale tree
+	// even when its config names a remote (default false; operator ruling
+	// TIN-5770 2026-12-17). It needs max_age of at least 24h. The pressure
+	// pass ignores it. Every other fixture rule still applies.
+	FixtureReposWithRemote bool `yaml:"fixture_repos_with_remote"`
 	// Pressure is the fill-gated pass (A-084, A-095, TIN-5770). Off by
 	// default.
 	Pressure RetentionTmpAgentsPressureConfig `yaml:"pressure"`
@@ -251,6 +256,13 @@ func (c RetentionConfig) Validate() error {
 		for _, g := range c.TmpAgents.FixtureRepoParents {
 			if _, err := filepath.Match(g, "x"); err != nil || g == "" || g == "*" || strings.Contains(g, "/") {
 				return fmt.Errorf("retention.tmp_agents.fixture_repo_parents: %q is not a usable path-element glob (a bare * is refused)", g)
+			}
+		}
+		if c.TmpAgents.FixtureReposWithRemote {
+			// The ruling covers leftovers more than a day old, so a shorter
+			// max_age must not widen it.
+			if err := validateRetentionAge("retention.tmp_agents.max_age with fixture_repos_with_remote", c.TmpAgents.MaxAge, 24*time.Hour); err != nil {
+				return err
 			}
 		}
 		if c.TmpAgents.MaxDirsPerCycle < 0 || c.TmpAgents.MaxEntriesPerDir < 0 {

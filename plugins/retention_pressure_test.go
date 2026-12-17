@@ -100,6 +100,24 @@ func TestRetentionPressureRemovesOldestFirstUntilStopPercent(t *testing.T) {
 	f.want("job-a", "job-b")
 }
 
+func TestRetentionPressureIgnoresTheRemoteAllowance(t *testing.T) {
+	git := gitOrSkip(t)
+	f := newPressureFixture(t)
+	f.cfg.Retention.TmpAgents.FixtureReposWithRemote = true
+	for name, remote := range map[string]bool{"job-remote": true, "job-plain": false} {
+		repo := filepath.Join(f.entry(name, 4), "pytest-of-jess", "pytest-1", "t0", "repo")
+		if err := os.MkdirAll(repo, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		retGit(t, git, repo, "init", "-q")
+		if remote {
+			retGit(t, git, repo, "remote", "add", "origin", "https://example.invalid/owner/repo.git")
+		}
+	}
+	f.run()
+	f.want("job-plain")
+}
+
 func TestRetentionPressureIdleUnderUsedPercent(t *testing.T) {
 	f := newPressureFixture(t)
 	f.used = 80 * pfGiB

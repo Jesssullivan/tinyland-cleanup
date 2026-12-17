@@ -482,6 +482,10 @@ retention:
     # no linked work trees is a test fixture and goes with its stale tree
     # (TIN-7495 ruling 2026-10-29). Empty keeps every .git.
     fixture_repo_parents: ["pytest-of-*"]
+    # Also let such a repository go when its config names a remote, inside
+    # pytest-of-*/pytest-N/ only (TIN-5770 ruling 2026-12-17). Needs max_age
+    # of at least 24h. The pressure pass ignores it.
+    fixture_repos_with_remote: false
     # Fill-gated pass (A-084, A-095, TIN-5770). Off by default. statfs on
     # each root is read every cycle; at or over used_percent, or under
     # free_space_floor, unheld entries go oldest first until the volume is

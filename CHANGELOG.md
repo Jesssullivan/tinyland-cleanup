@@ -4,6 +4,29 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`retention.tmp_agents.fixture_repos_with_remote` (default false) lets a
+  pytest fixture repository go with its stale `nix-shell.*` tree when its
+  config names a remote (operator ruling TIN-5770 2026-12-17).** It amends the
+  TIN-7495 rule for that class only. A repository outside
+  `fixture_repo_parents`, a `.git` file, linked work trees, an `[include]`, a
+  recent change and a live reference still keep the tree. The config refuses
+  to load with `max_age` under 24h, and the pressure pass ignores the setting.
+  With the setting on, every fixture repository, with a remote or not, must
+  sit in a numbered run (`pytest-of-*/pytest-N/`).
+
+### Fixed
+
+- **The `tmp_agents` pass keeps trees only the pressure pass kept (TIN-5770).**
+  A tree that may be the TMPDIR of an idle interactive `nix develop` shell, one
+  that holds a Nix GC root link and one that holds `.tinyland-keep` now stay,
+  with the new setting on or off.
+- **A fixture repository with `core.worktree`, a `config.worktree` file or an
+  `[include]` placed after another section on one line is kept.** A work tree
+  made elsewhere with `git init --separate-git-dir` leaves no trace in the
+  config and is not detected.
+
 ## [0.5.4] - 2026-11-20
 
 ### Changed
