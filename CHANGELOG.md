@@ -13,6 +13,17 @@ All notable changes to this project will be documented in this file.
   `fixture_repo_parents`, a `.git` file, linked work trees, an `[include]`, a
   recent change and a live reference still keep the tree. The config refuses
   to load with `max_age` under 24h, and the pressure pass ignores the setting.
+  The repository must sit in a numbered run (`pytest-of-*/pytest-N/`).
+
+### Fixed
+
+- **The `tmp_agents` pass keeps trees only the pressure pass kept (TIN-5770).**
+  A tree that may be the TMPDIR of an idle interactive `nix develop` shell, one
+  that holds a Nix GC root link and one that holds `.tinyland-keep` now stay,
+  with the new setting on or off.
+- **Fixture repositories whose work tree is elsewhere are kept.** That covers
+  `core.worktree`, `config.worktree` and an `[include]` placed after another
+  section on the same line.
 
 ## [0.5.4] - 2026-11-20
 

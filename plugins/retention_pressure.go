@@ -388,16 +388,10 @@ func (p *RetentionPlugin) decidePressure(ctx context.Context, cfg *config.Config
 		target.Reason = "live reference: " + live[0]
 		return target, false
 	}
-	real := resolvedOrSelf(path)
-	for _, g := range view.gcroots {
-		// Nix records the target as given or from getcwd(), so a root
-		// reached through a link (Darwin /tmp, /var/folders) is matched
-		// both ways.
-		if g == path || bbUnder(g, path) || g == real || bbUnder(g, real) {
-			target.Active = true
-			target.Reason = "holds a Nix GC root link " + g
-			return target, false
-		}
+	if why := gcRootInside(view.gcroots, path); why != "" {
+		target.Active = true
+		target.Reason = why
+		return target, false
 	}
 	if why := view.shells.holds(root, e); why != "" {
 		target.Active = true

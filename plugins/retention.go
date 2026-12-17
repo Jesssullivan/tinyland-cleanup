@@ -46,6 +46,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strconv"
@@ -214,6 +215,8 @@ func (p *RetentionPlugin) activityOptions(cfg *config.Config, roots []string) bb
 		OKComms:     cfg.Retention.UninspectableOKComms,
 		Within:      within,
 		EnvVars:     retentionEnvVars,
+		// tmpTreeHold compares them with the age of a nix-shell.* tree.
+		StartTimes: cfg.Retention.TmpAgents.Enabled,
 	}
 }
 
@@ -486,6 +489,14 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 		return target
 	}
 
+	if c.rule == retentionRuleTmpAgents {
+		if why := p.tmpTreeHold(c, activity); why != "" {
+			target.Active = true
+			target.Reason = why
+			return target
+		}
+	}
+
 	target.Protected = false
 	reason := fmt.Sprintf("newest change %s is older than %s with no live reference", stats.newest.UTC().Format(time.RFC3339), formatDevArtifactAge(c.maxAge))
 	if stats.fixtureRepos > 0 {
@@ -503,6 +514,34 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 		target.Reason = "would remove (report only; set retention." + c.rule + ".delete): " + reason
 	}
 	return target
+}
+
+// tmpTreeHold returns why a tree may be in use although no process refers to
+// it: a Nix GC root link inside, or an idle interactive nix develop shell,
+// whose TMPDIR the process table does not show (see retentionShells).
+func (p *RetentionPlugin) tmpTreeHold(c retentionCandidate, activity *bbActivity) string {
+	e := tempScanRoot{name: filepath.Base(c.path), path: c.path, info: c.info}
+	if why := pressureShells(activity, c.root).holds(c.root, e); why != "" {
+		return why
+	}
+	roots, err := readAutoGCRoots(p.gcrootsAutoDir())
+	if err != nil {
+		return "Nix GC roots unreadable: " + err.Error()
+	}
+	return gcRootInside(roots, c.path)
+}
+
+// gcRootInside names a Nix GC root link at or below path. Nix records the
+// target as given or from getcwd(), so a root reached through a link (Darwin
+// /tmp, /var/folders) is matched both ways.
+func gcRootInside(roots []string, path string) string {
+	real := resolvedOrSelf(path)
+	for _, g := range roots {
+		if g == path || bbUnder(g, path) || g == real || bbUnder(g, real) {
+			return "holds a Nix GC root link " + g
+		}
+	}
+	return ""
 }
 
 func retentionTargetType(rule string) string {
@@ -539,7 +578,7 @@ type retentionTreeStats struct {
 	allocated int64
 	apparent  int64
 	entries   int
-	// fixtureRepos counts the remote-less fixture repositories inside.
+	// fixtureRepos counts the fixture repositories inside.
 	fixtureRepos int
 }
 
@@ -561,6 +600,9 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 		stats.entries++
 		if limit > 0 && stats.entries > limit {
 			return fmt.Errorf("walk bound %d exceeded", limit)
+		}
+		if walked != path && d.Name() == config.RetentionKeepMarker {
+			return errors.New("holds keep marker " + d.Name())
 		}
 		if d.Name() == ".git" {
 			if why := retentionFixtureRepo(path, walked, d, fixtureParents, allowRemote); why != "" {
@@ -601,6 +643,13 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 	return stats, ""
 }
 
+var (
+	// pytestRunDir is the numbered run directory pytest makes.
+	pytestRunDir = regexp.MustCompile(`^pytest-[0-9]+$`)
+	// coreWorktreeLine is a core.worktree setting, lower-cased.
+	coreWorktreeLine = regexp.MustCompile(`(^|\])\s*worktree\s*=`)
+)
+
 // retentionFixtureRepo decides whether one .git inside a stale tmp_agents
 // tree is a test fixture repository that may go with the tree (operator
 // ruling TIN-7495 2026-10-29, "Allow removing remote-less fixture repos").
@@ -614,7 +663,13 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 //   - a config with no [include] section, and no [remote] section unless
 //     allowRemote is set (fixture_repos_with_remote, operator ruling TIN-5770
 //     2026-12-17), read directly;
-//   - no linked work trees (.git/worktrees) and no commondir.
+//   - no linked work trees (.git/worktrees), no commondir, no
+//     config.worktree and no core.worktree (the work tree is elsewhere);
+//   - with allowRemote, inside a numbered pytest run (pytest-of-*/pytest-N/),
+//     so a checkout that only sits below such a name is kept.
+//
+// A repository elsewhere that borrows objects from a fixture (git clone
+// --shared) is not visible from here.
 func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string, allowRemote bool) string {
 	if len(parents) == 0 {
 		return "fixture repositories are not allowed"
@@ -628,8 +683,11 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 	}
 	under := false
 	elems := strings.Split(rel, string(os.PathSeparator))
-	for _, e := range elems[:len(elems)-1] {
-		if retentionNameMatches(e, parents) {
+	for i, e := range elems[:len(elems)-1] {
+		if !retentionNameMatches(e, parents) {
+			continue
+		}
+		if !allowRemote || (i+2 < len(elems) && pytestRunDir.MatchString(elems[i+1])) {
 			under = true
 			break
 		}
@@ -643,12 +701,22 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		l := strings.ToLower(strings.TrimSpace(line))
-		if !allowRemote && strings.HasPrefix(l, "[remote") {
+		if strings.HasPrefix(l, "#") || strings.HasPrefix(l, ";") {
+			continue
+		}
+		// Git allows several sections on one line, so look past its start.
+		if !allowRemote && strings.Contains(l, "[remote") {
 			return "a remote is configured"
 		}
-		if strings.HasPrefix(l, "[include") {
+		if strings.Contains(l, "[include") {
 			return "config includes another file"
 		}
+		if coreWorktreeLine.MatchString(l) {
+			return "work tree is elsewhere (core.worktree)"
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(gitPath, "config.worktree")); err == nil {
+		return "has a config.worktree"
 	}
 	if _, err := os.Lstat(filepath.Join(gitPath, "commondir")); err == nil {
 		return "linked work tree (commondir)"

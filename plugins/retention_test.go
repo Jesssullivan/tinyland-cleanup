@@ -595,6 +595,28 @@ func TestRetentionRemoteAllowanceKeepsEveryOtherRule(t *testing.T) {
 		{"include", "pytest-of-jess/pytest-1/t0/repo", "includes another file", func(t *testing.T, repo string) {
 			retGit(t, git, repo, "config", "include.path", "/elsewhere")
 		}},
+		{"include after another section", "pytest-of-jess/pytest-1/t0/repo", "includes another file", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "config"), "[core][include]path = /elsewhere\n")
+		}},
+		{"core.worktree", "pytest-of-jess/pytest-1/t0/repo", "core.worktree", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "config"), "[core]\n\tworktree = /elsewhere\n")
+		}},
+		{"config.worktree", "pytest-of-jess/pytest-1/t0/repo", "config.worktree", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "config.worktree"), "[core]\n")
+		}},
+		{"commondir", "pytest-of-jess/pytest-1/t0/repo", "commondir", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "commondir"), "/elsewhere\n")
+		}},
+		{"unreadable config", "pytest-of-jess/pytest-1/t0/repo", "config unreadable", func(t *testing.T, repo string) {
+			if err := os.Remove(filepath.Join(repo, ".git", "config")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"keep marker", "pytest-of-jess/pytest-1/t0/repo", "holds keep marker", func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".tinyland-keep"), "")
+		}},
+		{"no numbered pytest run", "work/pytest-of-docs/checkout", "not under a fixture parent", func(*testing.T, string) {}},
+		{"named folder without a run", "pytest-of-docs/work/checkout", "not under a fixture parent", func(*testing.T, string) {}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRetFixture(t)
@@ -611,6 +633,62 @@ func TestRetentionRemoteAllowanceKeepsEveryOtherRule(t *testing.T) {
 				t.Fatal("repository removed")
 			}
 		})
+	}
+}
+
+func retAppend(t *testing.T, path, text string) {
+	t.Helper()
+	fh, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.WriteString(text); err != nil {
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// An idle nix develop shell shows only its rc file, never its TMPDIR.
+func TestRetentionKeepsTheTreeOfAnIdleDevelopShell(t *testing.T) {
+	git := gitOrSkip(t)
+	for _, tc := range []struct {
+		name  string
+		start time.Time
+		keep  bool
+	}{
+		{"shell started before the tree", time.Now().Add(-time.Hour), true},
+		{"start time unknown", time.Time{}, true},
+		{"shell started after the tree", time.Now().Add(time.Hour), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetFixture(t)
+			f.cfg.Retention.TmpAgents.Delete = true
+			f.cfg.Retention.TmpAgents.FixtureReposWithRemote = true
+			dir, repo := f.fixtureRepo(git, "nix-shell.idle", "pytest-of-jess/pytest-1/t0/repo")
+			retGit(t, git, repo, "remote", "add", "origin", "https://example.invalid/owner/repo.git")
+			f.procs = []bbProc{{pid: 77, cmdline: "bash --rcfile " + filepath.Join(f.root, "nix-shell.rcAbC"), start: tc.start}}
+			f.cleanup()
+			if pathExists(dir) != tc.keep {
+				t.Fatalf("tree present=%t, want %t", pathExists(dir), tc.keep)
+			}
+		})
+	}
+}
+
+func TestRetentionKeepsATreeThatHoldsAGCRootLink(t *testing.T) {
+	f := newRetFixture(t)
+	f.cfg.Retention.TmpAgents.Delete = true
+	f.plugin.gcrootsDir = t.TempDir()
+	dir := filepath.Join(f.root, "nix-shell.root")
+	f.file(filepath.Join(dir, "result"), 1)
+	if err := os.Symlink(filepath.Join(dir, "result"), filepath.Join(f.plugin.gcrootsDir, "abc")); err != nil {
+		t.Fatal(err)
+	}
+	f.cleanup()
+	if !pathExists(dir) {
+		t.Fatal("tree with a Nix GC root link removed")
 	}
 }
 
