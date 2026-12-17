@@ -8,7 +8,7 @@ Updated: 2026-12-17
   `retention.tmp_agents.fixture_repos_with_remote`, default false. The
   `tmp_agents` pass also keeps the tree of an idle `nix develop` shell, a
   tree with a Nix GC root link and a tree with `.tinyland-keep`.
-- **Validated on Linux** (sting, x86_64, Go 1.26): the retention tests in
+- **Validated on Linux** (sting, x86_64, Go 1.27.4): the retention tests in
   `./config` and `./plugins` passed at the #190 head 776282cc. The full
   `./config` suite passed at 2667bd03. The full `./plugins` suite had one
   failure there, `TestHomeLanesStaleWorkRecheckAsksGitAgain`, which depends
@@ -21,7 +21,8 @@ Updated: 2026-12-17
 - **The release commit** changes only the version strings, this file and
   the changelog.
 - **Not validated:** CI, the Bazel build and test graph, the release
-  workflow and a Darwin test run. `go vet` passed for Darwin. No test covers
+  workflow and a Darwin test run. `go vet` on `./config`
+  and `./plugins` passed for Darwin at 2667bd03. No test covers
   start times in the plan scan. A missing start time keeps the tree.
 
 ## v0.5.4 (TIN-5770)
