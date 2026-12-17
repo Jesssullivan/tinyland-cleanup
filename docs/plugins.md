@@ -216,7 +216,9 @@ immediately before removal:
   `tmp_agents.fixture_repo_parents` (default `pytest-of-*`) whose config has
   no `[remote]` and no `[include]` section and that has no linked work trees.
   A `.git` file, a remote, a repository anywhere else, or an empty
-  `fixture_repo_parents` keeps the tree;
+  `fixture_repo_parents` keeps the tree. `tmp_agents.fixture_repos_with_remote`
+  (default false, operator ruling TIN-5770 2026-12-17) lifts only the remote
+  rule. It needs `max_age` of at least 24h, and the pressure pass ignores it;
 - it is under `dev_artifacts.protect_paths`, holds files a Git repository
   tracks, or sits in a work tree with uncommitted changes, unpushed commits
   or no upstream;

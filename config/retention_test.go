@@ -59,3 +59,23 @@ func TestLoadConfigRefusesBadRetention(t *testing.T) {
 		t.Fatal("disk_cache_max_age under the floor loaded")
 	}
 }
+
+func TestLoadConfigRemoteFixturesNeedADay(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	for age, ok := range map[string]bool{"23h": false, "24h": true} {
+		body := "enable:\n  retention: true\nretention:\n  tmp_agents:\n    fixture_repos_with_remote: true\n    max_age: " + age + "\n"
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfg, err := LoadConfig(path)
+		if (err == nil) != ok {
+			t.Fatalf("max_age %s: err=%v, want loads=%t", age, err, ok)
+		}
+		if ok && !cfg.Retention.TmpAgents.FixtureReposWithRemote {
+			t.Fatal("setting not loaded")
+		}
+	}
+	if DefaultConfig().Retention.TmpAgents.FixtureReposWithRemote {
+		t.Fatal("setting must be off by default")
+	}
+}

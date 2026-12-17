@@ -453,7 +453,7 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 	if c.rule == retentionRuleTmpAgents {
 		fixtureParents = cfg.Retention.TmpAgents.FixtureRepoParents
 	}
-	stats, why := p.walkTree(ctx, path, uint64(st.Dev), walkLimit, fixtureParents)
+	stats, why := p.walkTree(ctx, path, uint64(st.Dev), walkLimit, fixtureParents, cfg.Retention.TmpAgents.FixtureReposWithRemote)
 	target.Bytes = stats.allocated
 	if stats.apparent != stats.allocated {
 		target.LogicalBytes = stats.apparent
@@ -489,7 +489,11 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 	target.Protected = false
 	reason := fmt.Sprintf("newest change %s is older than %s with no live reference", stats.newest.UTC().Format(time.RFC3339), formatDevArtifactAge(c.maxAge))
 	if stats.fixtureRepos > 0 {
-		reason += fmt.Sprintf("; holds %d remote-less fixture repo(s)", stats.fixtureRepos)
+		kind := "remote-less fixture repo(s)"
+		if c.rule == retentionRuleTmpAgents && cfg.Retention.TmpAgents.FixtureReposWithRemote {
+			kind = "fixture repo(s), remotes allowed"
+		}
+		reason += fmt.Sprintf("; holds %d %s", stats.fixtureRepos, kind)
 	}
 	if deleteFlag {
 		target.Action = "delete"
@@ -544,7 +548,7 @@ type retentionTreeStats struct {
 //
 // A .git keeps the tree unless it is a fixture repository (see
 // retentionFixtureRepo) and fixtureParents is not empty.
-func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64, limit int, fixtureParents []string) (retentionTreeStats, string) {
+func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64, limit int, fixtureParents []string, allowRemote bool) (retentionTreeStats, string) {
 	var stats retentionTreeStats
 	now := p.clock()
 	err := filepath.WalkDir(path, func(walked string, d fs.DirEntry, walkErr error) error {
@@ -559,7 +563,7 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 			return fmt.Errorf("walk bound %d exceeded", limit)
 		}
 		if d.Name() == ".git" {
-			if why := retentionFixtureRepo(path, walked, d, fixtureParents); why != "" {
+			if why := retentionFixtureRepo(path, walked, d, fixtureParents, allowRemote); why != "" {
 				return errors.New("contains a Git repository (.git): Git custody (" + why + ")")
 			}
 			stats.fixtureRepos++
@@ -607,9 +611,11 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 //     elsewhere, so it is never a fixture);
 //   - below a path element of the tree that matches a fixture parent glob
 //     (default pytest-of-*, the pytest basetemp root);
-//   - a config with no [remote] and no [include] section, read directly;
+//   - a config with no [include] section, and no [remote] section unless
+//     allowRemote is set (fixture_repos_with_remote, operator ruling TIN-5770
+//     2026-12-17), read directly;
 //   - no linked work trees (.git/worktrees) and no commondir.
-func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string) string {
+func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string, allowRemote bool) string {
 	if len(parents) == 0 {
 		return "fixture repositories are not allowed"
 	}
@@ -637,7 +643,7 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string)
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		l := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(l, "[remote") {
+		if !allowRemote && strings.HasPrefix(l, "[remote") {
 			return "a remote is configured"
 		}
 		if strings.HasPrefix(l, "[include") {

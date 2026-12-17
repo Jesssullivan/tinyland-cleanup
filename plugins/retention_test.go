@@ -562,6 +562,58 @@ func TestRetentionKeepsFixtureRepoWithRemote(t *testing.T) {
 	}
 }
 
+func TestRetentionRemovesFixtureRepoWithRemoteWhenAllowed(t *testing.T) {
+	git := gitOrSkip(t)
+	f := newRetFixture(t)
+	f.cfg.Retention.TmpAgents.Delete = true
+	f.cfg.Retention.TmpAgents.FixtureReposWithRemote = true
+	dir, repo := f.fixtureRepo(git, "nix-shell.rem01", "pytest-of-jess/pytest-7/test_push_0/repo")
+	retGit(t, git, repo, "remote", "add", "origin", "https://example.invalid/owner/repo.git")
+	tg := retTarget(t, f.plan(), dir)
+	if tg.Protected || !strings.Contains(tg.Reason, "remotes allowed") {
+		t.Fatalf("fixture repo with a remote not eligible: %+v", tg)
+	}
+	f.cleanup()
+	if pathExists(dir) {
+		t.Fatal("stale tree with a remote-naming fixture repo was not removed")
+	}
+}
+
+func TestRetentionRemoteAllowanceKeepsEveryOtherRule(t *testing.T) {
+	git := gitOrSkip(t)
+	for _, tc := range []struct {
+		name, rel, want string
+		setup           func(t *testing.T, repo string)
+	}{
+		{"outside a fixture parent", "scratch/checkout", "not under a fixture parent", func(*testing.T, string) {}},
+		{"at the parent itself", "pytest-of-jess", "not under a fixture parent", func(*testing.T, string) {}},
+		{"linked work tree", "pytest-of-jess/pytest-1/t0/repo", "linked work trees", func(t *testing.T, repo string) {
+			retGit(t, git, repo, "add", "receipt.json")
+			retGit(t, git, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x")
+			retGit(t, git, repo, "worktree", "add", "-q", filepath.Join(t.TempDir(), "elsewhere"))
+		}},
+		{"include", "pytest-of-jess/pytest-1/t0/repo", "includes another file", func(t *testing.T, repo string) {
+			retGit(t, git, repo, "config", "include.path", "/elsewhere")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetFixture(t)
+			f.cfg.Retention.TmpAgents.Delete = true
+			f.cfg.Retention.TmpAgents.FixtureReposWithRemote = true
+			dir, repo := f.fixtureRepo(git, "nix-shell.rem02", tc.rel)
+			retGit(t, git, repo, "remote", "add", "origin", "https://example.invalid/owner/repo.git")
+			tc.setup(t, repo)
+			if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, tc.want) {
+				t.Fatalf("want a keep for %q: %+v", tc.want, tg)
+			}
+			f.cleanup()
+			if !pathExists(repo) {
+				t.Fatal("repository removed")
+			}
+		})
+	}
+}
+
 func TestRetentionKeepsGitOutsideFixtureParents(t *testing.T) {
 	git := gitOrSkip(t)
 	for _, tc := range []struct{ name, rel string }{

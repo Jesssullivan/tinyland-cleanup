@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- **`retention.tmp_agents.fixture_repos_with_remote` (default false) lets a
+  pytest fixture repository go with its stale `nix-shell.*` tree when its
+  config names a remote (operator ruling TIN-5770 2026-12-17).** It amends the
+  TIN-7495 rule for that class only. A repository outside
+  `fixture_repo_parents`, a `.git` file, linked work trees, an `[include]`, a
+  recent change and a live reference still keep the tree. The config refuses
+  to load with `max_age` under 24h, and the pressure pass ignores the setting.
+
 ## [0.5.4] - 2026-11-20
 
 ### Changed

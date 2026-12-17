@@ -425,7 +425,7 @@ func (p *RetentionPlugin) decidePressure(ctx context.Context, cfg *config.Config
 			return errors.New("holds keep marker " + d.Name())
 		}
 		if d.Name() == ".git" {
-			if why := retentionFixtureRepo(path, walked, d, cfg.Retention.TmpAgents.FixtureRepoParents); why != "" {
+			if why := retentionFixtureRepo(path, walked, d, cfg.Retention.TmpAgents.FixtureRepoParents, false); why != "" {
 				return errors.New("contains a Git repository (.git): Git custody (" + why + ")")
 			}
 			stats.fixtureRepos++
