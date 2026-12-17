@@ -1,6 +1,29 @@
 # Validation status
 
-Updated: 2026-11-20
+Updated: 2026-12-17
+
+## v0.5.5 (TIN-5770)
+
+- **Scope:** #190, the one change on main since v0.5.4. New key
+  `retention.tmp_agents.fixture_repos_with_remote`, default false. The
+  `tmp_agents` pass also keeps the tree of an idle `nix develop` shell, a
+  tree with a Nix GC root link and a tree with `.tinyland-keep`.
+- **Validated on Linux** (sting, x86_64, Go 1.27.4): the retention tests in
+  `./config` and `./plugins` passed at the #190 head 776282cc. The full
+  `./config` suite passed at 2667bd03. The full `./plugins` suite had one
+  failure there, `TestHomeLanesStaleWorkRecheckAsksGitAgain`, which depends
+  on free space and fails the same way on v0.5.4. The later commit changes
+  comments, docs and tests only.
+- **Host run in apply mode:** on sting, 2026-12-17, 06:35Z to 07:14Z, with a
+  binary built from 2667bd03, the key on, `max_age` 24h, no folder bound and
+  2,000,000 entries a tree. It removed 796 `nix-shell.*` trees, 59.8 GiB,
+  with no failed removal.
+- **The release commit** changes only the version strings, this file and
+  the changelog.
+- **Not validated:** CI, the Bazel build and test graph, the release
+  workflow and a Darwin test run. `go vet` on `./config`
+  and `./plugins` passed for Darwin at 2667bd03. No test covers
+  start times in the plan scan. A missing start time keeps the tree.
 
 ## v0.5.4 (TIN-5770)
 
