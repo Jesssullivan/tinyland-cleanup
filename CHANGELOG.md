@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-17
+
 ### Added
 
 - **`retention.tmp_agents.fixture_repos_with_remote` (default false) lets a
