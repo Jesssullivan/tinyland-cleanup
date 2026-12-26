@@ -215,6 +215,11 @@ immediately before removal:
   stale tree. That is a real `.git` directory below a path element matching
   `tmp_agents.fixture_repo_parents` (default `pytest-of-*`) whose config has
   no `[remote]` and no `[include]` section and that has no linked work trees.
+  A `.git` with no config file at all counts too, but only inside a numbered
+  run (`pytest-of-<user>/pytest-<N>/`) and with nothing in `remotes/`,
+  `branches/` or `refs/remotes/` and no remote-tracking ref in `packed-refs`.
+  A config that is there but cannot be read, or is not a regular file (a
+  symlink, a directory), keeps the tree.
   A `.git` file, a remote, a repository anywhere else, or an empty
   `fixture_repo_parents` keeps the tree. `tmp_agents.fixture_repos_with_remote`
   (default false, operator ruling TIN-5770 2026-12-17) lifts only the remote
@@ -236,6 +241,12 @@ Sizes are allocated blocks, so a sparse file counts what it occupies; the
 apparent size is in `logical_bytes`. Plan metadata carries per-rule
 `eligible_count`, `eligible_bytes`, `eligible_logical_bytes`, `live_count`,
 `kept_count` and the floor reading of every volume.
+
+Each `retention.interval` pass logs one info line, `retention kept trees of any
+age for Git custody`, with the number of trees and a count per reason. The walk
+stops at the first `.git` that keeps a tree, before the tree's age is known. So
+the counts include trees younger than `max_age`, and each tree counts once,
+under the first reason found. The pressure pass does not log this line.
 
 #### Pressure pass
 

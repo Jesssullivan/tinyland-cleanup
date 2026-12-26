@@ -480,7 +480,8 @@ retention:
     max_entries_per_dir: 200000
     # A .git below one of these path elements with no remote, no include and
     # no linked work trees is a test fixture and goes with its stale tree
-    # (TIN-7495 ruling 2026-10-29). Empty keeps every .git.
+    # (TIN-7495 ruling 2026-10-29). Empty keeps every .git. A .git with no
+    # config file counts only inside pytest-of-<user>/pytest-<N>/.
     fixture_repo_parents: ["pytest-of-*"]
     # Also let such a repository go when its config names a remote, inside
     # pytest-of-*/pytest-N/ only (TIN-5770 ruling 2026-12-17). Needs max_age

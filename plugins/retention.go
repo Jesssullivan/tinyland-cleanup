@@ -458,6 +458,7 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 	}
 	stats, why := p.walkTree(ctx, path, uint64(st.Dev), walkLimit, fixtureParents, cfg.Retention.TmpAgents.FixtureReposWithRemote)
 	target.Bytes = stats.allocated
+	target.gitCustody = stats.gitCustody
 	if stats.apparent != stats.allocated {
 		target.LogicalBytes = stats.apparent
 	}
@@ -472,6 +473,7 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 	}
 	if why := retentionGitReason(ctx, git, path); why != "" {
 		target.Reason = why
+		target.gitCustody = gitCustodyWorkTree
 		return target
 	}
 	if busy != "" {
@@ -580,7 +582,13 @@ type retentionTreeStats struct {
 	entries   int
 	// fixtureRepos counts the fixture repositories inside.
 	fixtureRepos int
+	// gitCustody is why a .git inside keeps the tree, if one does.
+	gitCustody string
 }
+
+// gitCustodyWorkTree is the summary label for a retentionGitReason keep, whose
+// own text names a path.
+const gitCustodyWorkTree = "tracked files or unsaved work in a Git work tree"
 
 // walkTree measures a tree and applies the structural rules. A non-empty
 // reason keeps the tree.
@@ -606,6 +614,7 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 		}
 		if d.Name() == ".git" {
 			if why := retentionFixtureRepo(path, walked, d, fixtureParents, allowRemote); why != "" {
+				stats.gitCustody = why
 				return errors.New("contains a Git repository (.git): Git custody (" + why + ")")
 			}
 			stats.fixtureRepos++
@@ -644,6 +653,8 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 }
 
 var (
+	// pytestUserDir is the pytest basetemp root, which names its user.
+	pytestUserDir = regexp.MustCompile(`^pytest-of-.+$`)
 	// pytestRunDir is the numbered run directory pytest makes.
 	pytestRunDir = regexp.MustCompile(`^pytest-[0-9]+$`)
 	// coreWorktreeLine is a core.worktree setting, lower-cased.
@@ -660,9 +671,12 @@ var (
 //     elsewhere, so it is never a fixture);
 //   - below a path element of the tree that matches a fixture parent glob
 //     (default pytest-of-*, the pytest basetemp root);
-//   - a config with no [include] section, and no [remote] section unless
-//     allowRemote is set (fixture_repos_with_remote, operator ruling TIN-5770
-//     2026-12-17), read directly;
+//   - a config that is a regular file with no [include] section, and no
+//     [remote] section unless allowRemote is set (fixture_repos_with_remote,
+//     operator ruling TIN-5770 2026-12-17), read directly;
+//   - or no config at all, inside a numbered pytest run and with no trace of
+//     a remote elsewhere in the .git (see gitRemoteTrace). Tests write such
+//     fakes by hand. Any other failure to read the config keeps the tree;
 //   - no linked work trees (.git/worktrees), no commondir, no
 //     config.worktree and no core.worktree;
 //   - with allowRemote, inside a numbered pytest run (pytest-of-*/pytest-N/),
@@ -696,9 +710,17 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 	if !under {
 		return "not under a fixture parent " + strings.Join(parents, ", ")
 	}
-	raw, err := os.ReadFile(filepath.Join(gitPath, "config"))
-	if err != nil {
-		return "config unreadable"
+	raw, absent, why := readFixtureConfig(gitPath)
+	if why != "" {
+		return why
+	}
+	if absent {
+		if !inPytestRun(elems) {
+			return "config missing outside a numbered pytest run"
+		}
+		if trace := gitRemoteTrace(gitPath); trace != "" {
+			return "config missing but " + trace
+		}
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
 		l := strings.ToLower(strings.TrimSpace(line))
@@ -726,6 +748,91 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 		return "has linked work trees"
 	}
 	return ""
+}
+
+// Test seams for reading one .git/config.
+var (
+	retentionLstat    = os.Lstat
+	retentionReadFile = os.ReadFile
+)
+
+// readFixtureConfig reads the config of one .git directory. absent is true
+// only when lstat reports that no entry has that name. why is the reason to
+// keep the tree for every other case without a readable regular file: a
+// permission or I/O error, a directory, a symlink wherever it leads.
+func readFixtureConfig(gitPath string) (raw []byte, absent bool, why string) {
+	path := filepath.Join(gitPath, "config")
+	info, err := retentionLstat(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, true, ""
+	}
+	if err != nil {
+		return nil, false, "config unreadable"
+	}
+	if !info.Mode().IsRegular() {
+		return nil, false, "config is not a regular file"
+	}
+	if raw, err = retentionReadFile(path); err != nil {
+		return nil, false, "config unreadable"
+	}
+	return raw, false, ""
+}
+
+// inPytestRun reports whether a repository, given as path elements below the
+// tree, sits inside pytest-of-<user>/pytest-<N>/.
+func inPytestRun(elems []string) bool {
+	for i := 0; i+2 < len(elems); i++ {
+		if pytestUserDir.MatchString(elems[i]) && pytestRunDir.MatchString(elems[i+1]) {
+			return true
+		}
+	}
+	return false
+}
+
+// gitRemoteTrace names a sign of a remote that a .git without a config still
+// carries: a remote defined in the legacy remotes/ or branches/ directory, or
+// a remote-tracking ref. A place that cannot be read counts as a sign.
+func gitRemoteTrace(gitPath string) string {
+	for _, dir := range []string{"remotes", "branches", "refs/remotes"} {
+		entries, err := os.ReadDir(filepath.Join(gitPath, dir))
+		if len(entries) > 0 || (err != nil && !errors.Is(err, fs.ErrNotExist)) {
+			return dir + " names a remote or is unreadable"
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(gitPath, "packed-refs"))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return "packed-refs is unreadable"
+	}
+	if strings.Contains(string(raw), " refs/remotes/") {
+		return "packed-refs names a remote"
+	}
+	return ""
+}
+
+// gitCustodySummary counts the trees kept for Git custody by reason, the most
+// common first.
+func gitCustodySummary(candidates []retentionCandidate) (trees int, reasons string) {
+	counts := map[string]int{}
+	for _, c := range candidates {
+		if why := c.target.gitCustody; why != "" {
+			counts[why]++
+			trees++
+		}
+	}
+	names := make([]string, 0, len(counts))
+	for n := range counts {
+		names = append(names, n)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		if counts[names[i]] != counts[names[j]] {
+			return counts[names[i]] > counts[names[j]]
+		}
+		return names[i] < names[j]
+	})
+	for i, n := range names {
+		names[i] = fmt.Sprintf("%s: %d", n, counts[n])
+	}
+	return trees, strings.Join(names, "; ")
 }
 
 // evaluateFloors raises an alert for every volume under the floor.
@@ -954,6 +1061,12 @@ func (p *RetentionPlugin) Cleanup(ctx context.Context, level CleanupLevel, cfg *
 	}
 	for _, t := range pass.reports {
 		logger.Info("retention report (never deleted)", "path", t.Path, "bytes", t.Bytes, "reason", t.Reason)
+	}
+
+	// One line a pass. A .git keeps a tree before its age is known, so the
+	// counts include trees younger than max_age.
+	if n, reasons := gitCustodySummary(pass.candidates); n > 0 {
+		logger.Info("retention kept trees of any age for Git custody", "trees", n, "reasons", reasons)
 	}
 
 	var fresh *bbActivity

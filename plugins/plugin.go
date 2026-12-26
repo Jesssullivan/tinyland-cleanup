@@ -141,6 +141,8 @@ type CleanupTarget struct {
 	Action string `json:"action"`
 	// Reason explains why the action was selected.
 	Reason string `json:"reason,omitempty"`
+	// gitCustody is the Git custody reason alone, for the retention summary.
+	gitCustody string
 }
 
 func annotateCleanupTargetPolicy(target *CleanupTarget, tier string, reclaim string) {

@@ -3,6 +3,7 @@
 package plugins
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -608,6 +610,9 @@ func TestRetentionRemoteAllowanceKeepsEveryOtherRule(t *testing.T) {
 			retAppend(t, filepath.Join(repo, ".git", "commondir"), "/elsewhere\n")
 		}},
 		{"unreadable config", "pytest-of-jess/pytest-1/t0/repo", "config unreadable", func(t *testing.T, repo string) {
+			failConfigRead(t, nil, syscall.EACCES)
+		}},
+		{"missing config without a run", "pytest-of-jess/work/t0/repo", "not under a fixture parent", func(t *testing.T, repo string) {
 			if err := os.Remove(filepath.Join(repo, ".git", "config")); err != nil {
 				t.Fatal(err)
 			}
@@ -776,4 +781,258 @@ func TestRetentionKeepsFixtureGitfileAndLinkedWorktrees(t *testing.T) {
 			t.Fatalf("fixture repo removable with fixture_repo_parents empty: %+v", tg)
 		}
 	})
+}
+
+// fakeRepo writes the .git a test makes by hand: a HEAD, and a config only
+// when one is given. It returns the root and the repository.
+func (f *retFixture) fakeRepo(root, rel, cfg string) (string, string) {
+	f.t.Helper()
+	dir := filepath.Join(f.root, root)
+	repo := filepath.Join(dir, rel)
+	f.file(filepath.Join(repo, "receipt.json"), 64)
+	if err := os.Mkdir(filepath.Join(repo, ".git"), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	retAppend(f.t, filepath.Join(repo, ".git", "HEAD"), "ref: refs/heads/main\n")
+	if cfg != "" {
+		retAppend(f.t, filepath.Join(repo, ".git", "config"), cfg)
+	}
+	return dir, repo
+}
+
+// failConfigRead makes the lstat or the read of every .git/config fail.
+func failConfigRead(t *testing.T, lstat, read error) {
+	t.Helper()
+	oldLstat, oldRead := retentionLstat, retentionReadFile
+	t.Cleanup(func() { retentionLstat, retentionReadFile = oldLstat, oldRead })
+	if lstat != nil {
+		retentionLstat = func(path string) (os.FileInfo, error) {
+			return nil, &os.PathError{Op: "lstat", Path: path, Err: lstat}
+		}
+	}
+	if read != nil {
+		retentionReadFile = func(path string) ([]byte, error) {
+			return nil, &os.PathError{Op: "open", Path: path, Err: read}
+		}
+	}
+}
+
+func TestRetentionFixtureConfigMissingOrPresent(t *testing.T) {
+	const (
+		noRemote = "[core]\n\tbare = false\n"
+		remote   = noRemote + "[remote \"origin\"]\n\turl = https://example.invalid/o/child.git\n"
+		inRun    = "pytest-of-x/pytest-3/t0/child"
+	)
+	symlink := func(t *testing.T, target, link string) {
+		t.Helper()
+		if err := os.Symlink(target, link); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write := func(rel, text string) func(*testing.T, string) {
+		return func(t *testing.T, repo string) {
+			path := filepath.Join(repo, ".git", rel)
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			retAppend(t, path, text)
+		}
+	}
+	for _, tc := range []struct {
+		name, rel, cfg string
+		allowRemote    bool
+		setup          func(t *testing.T, repo string)
+		want           string // the reason that keeps the tree; empty when it goes
+	}{
+		// No config at all.
+		{name: "missing in a numbered run", rel: inRun},
+		{name: "missing in a numbered run, xdist worker", rel: "pytest-of-x/pytest-3/popen-gw0/t0/child"},
+		{name: "missing in a numbered run, remotes allowed", rel: inRun, allowRemote: true},
+		{name: "missing in a run below another folder", rel: "tmp/" + inRun},
+		{name: "missing outside any pytest folder", rel: "scratch/checkout", want: "not under a fixture parent"},
+		{name: "missing with only the user folder", rel: "pytest-of-x/work/t0/child", want: "config missing outside a numbered pytest run"},
+		{name: "missing with only the run folder", rel: "work/pytest-3/t0/child", want: "not under a fixture parent"},
+		{name: "missing with a folder between the two", rel: "pytest-of-x/work/pytest-3/t0/child", want: "config missing outside a numbered pytest run"},
+		{name: "missing with the two the wrong way round", rel: "pytest-3/pytest-of-x/t0/child", want: "config missing outside a numbered pytest run"},
+		{name: "missing with a name that is not a run number", rel: "pytest-of-x/pytest-3x/t0/child", want: "config missing outside a numbered pytest run"},
+		{name: "missing with no user in the name", rel: "pytest-of-/pytest-3/t0/child", want: "config missing outside a numbered pytest run"},
+		{name: "missing at the run folder itself", rel: "pytest-of-x/pytest-3", want: "config missing outside a numbered pytest run"},
+		// No config, and the .git still points elsewhere.
+		{name: "missing with a legacy remotes file", rel: inRun, setup: write("remotes/origin", "URL: https://example.invalid/o/r.git\n"), want: "config missing but remotes"},
+		{name: "missing with a legacy branches file", rel: inRun, setup: write("branches/origin", "https://example.invalid/o/r.git\n"), want: "config missing but branches"},
+		{name: "missing with a remote-tracking ref", rel: inRun, setup: write("refs/remotes/origin/main", "0\n"), want: "config missing but refs/remotes"},
+		{name: "missing with a packed remote-tracking ref", rel: inRun, setup: write("packed-refs", "0123 refs/remotes/origin/main\n"), want: "config missing but packed-refs"},
+		{name: "missing with packed local refs only", rel: inRun, setup: write("packed-refs", "0123 refs/heads/main\n")},
+		{name: "missing with a commondir", rel: inRun, setup: write("commondir", "/elsewhere\n"), want: "commondir"},
+		{name: "missing with a config.worktree", rel: inRun, setup: write("config.worktree", "[core]\n"), want: "config.worktree"},
+		{name: "missing with a linked work tree", rel: inRun, setup: write("worktrees/wt/gitdir", "/elsewhere/.git\n"), want: "linked work trees"},
+		{name: "missing beside a repository with a remote", rel: inRun, setup: func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, "x"), "")
+			sibling := filepath.Join(filepath.Dir(repo), "sibling", ".git")
+			if err := os.MkdirAll(sibling, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			retAppend(t, filepath.Join(sibling, "config"), remote)
+		}, want: "a remote is configured"},
+		// A config that is there: as before.
+		{name: "present, no remote", rel: inRun, cfg: noRemote},
+		{name: "present, no remote, no run", rel: "pytest-of-x/work/t0/child", cfg: noRemote},
+		{name: "present, remote", rel: inRun, cfg: remote, want: "a remote is configured"},
+		{name: "present, remote, remotes allowed", rel: inRun, cfg: remote, allowRemote: true},
+		// A config or .git of another kind.
+		{name: "config is a directory", rel: inRun, setup: func(t *testing.T, repo string) {
+			if err := os.Mkdir(filepath.Join(repo, ".git", "config"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}, want: "config is not a regular file"},
+		{name: "config is a dangling symlink", rel: inRun, setup: func(t *testing.T, repo string) {
+			symlink(t, filepath.Join(t.TempDir(), "gone"), filepath.Join(repo, ".git", "config"))
+		}, want: "config is not a regular file"},
+		{name: "config is a symlink out of the tree", rel: inRun, setup: func(t *testing.T, repo string) {
+			out := filepath.Join(t.TempDir(), "config")
+			retAppend(t, out, noRemote)
+			symlink(t, out, filepath.Join(repo, ".git", "config"))
+		}, want: "config is not a regular file"},
+		{name: "config is a symlink inside the .git", rel: inRun, setup: func(t *testing.T, repo string) {
+			retAppend(t, filepath.Join(repo, ".git", "real"), noRemote)
+			symlink(t, "real", filepath.Join(repo, ".git", "config"))
+		}, want: "config is not a regular file"},
+		{name: ".git is a file", rel: inRun, setup: func(t *testing.T, repo string) {
+			if err := os.RemoveAll(filepath.Join(repo, ".git")); err != nil {
+				t.Fatal(err)
+			}
+			retAppend(t, filepath.Join(repo, ".git"), "gitdir: /elsewhere/.git/worktrees/wt\n")
+		}, want: ".git is not a directory"},
+		{name: ".git is a symlink", rel: inRun, setup: func(t *testing.T, repo string) {
+			out := filepath.Join(t.TempDir(), "real.git")
+			if err := os.Rename(filepath.Join(repo, ".git"), out); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, out, filepath.Join(repo, ".git"))
+		}, want: ".git is not a directory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetFixture(t)
+			f.cfg.Retention.TmpAgents.Delete = true
+			f.cfg.Retention.TmpAgents.FixtureReposWithRemote = tc.allowRemote
+			dir, repo := f.fakeRepo("nix-shell.cfg", tc.rel, tc.cfg)
+			if tc.setup != nil {
+				tc.setup(t, repo)
+			}
+			tg := retTarget(t, f.plan(), dir)
+			if tg.Protected != (tc.want != "") || !strings.Contains(tg.Reason, tc.want) {
+				t.Fatalf("want keep reason %q: %+v", tc.want, tg)
+			}
+			f.cleanup()
+			if pathExists(dir) != (tc.want != "") {
+				t.Fatalf("tree present=%t, want keep reason %q", pathExists(dir), tc.want)
+			}
+		})
+	}
+}
+
+// A missing config lifts the Git rule only: a young tree still stays.
+func TestRetentionMissingConfigKeepsAYoungTree(t *testing.T) {
+	f := newRetFixture(t)
+	f.cfg.Retention.TmpAgents.Delete = true
+	f.plugin.now = time.Now
+	dir, _ := f.fakeRepo("nix-shell.cfg", "pytest-of-x/pytest-3/t0/child", "")
+	if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, "recent change") {
+		t.Fatalf("young tree not kept on age: %+v", tg)
+	}
+}
+
+// Only "no such entry" counts as missing. Every other error keeps the tree,
+// with the remote allowance on too.
+func TestRetentionConfigErrorsKeepTheTree(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		lstat, read error
+	}{
+		{"lstat permission denied", syscall.EACCES, nil},
+		{"lstat operation not permitted", syscall.EPERM, nil},
+		{"lstat I/O error", syscall.EIO, nil},
+		{"lstat not a directory", syscall.ENOTDIR, nil},
+		{"lstat symlink loop", syscall.ELOOP, nil},
+		{"read permission denied", nil, syscall.EACCES},
+		{"read I/O error", nil, syscall.EIO},
+		{"config gone between lstat and read", nil, syscall.ENOENT},
+	} {
+		for _, allowRemote := range []bool{false, true} {
+			t.Run(tc.name+", remotes allowed "+strconv.FormatBool(allowRemote), func(t *testing.T) {
+				f := newRetFixture(t)
+				f.cfg.Retention.TmpAgents.Delete = true
+				f.cfg.Retention.TmpAgents.FixtureReposWithRemote = allowRemote
+				dir, _ := f.fakeRepo("nix-shell.cfg", "pytest-of-x/pytest-3/t0/child", "[core]\n")
+				failConfigRead(t, tc.lstat, tc.read)
+				if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, "config unreadable") {
+					t.Fatalf("tree not kept: %+v", tg)
+				}
+				f.cleanup()
+				if !pathExists(dir) {
+					t.Fatal("tree with an unreadable config removed")
+				}
+			})
+		}
+	}
+}
+
+// The same with real permissions, on the config and on the .git around it.
+func TestRetentionConfigPermissionDeniedKeepsTheTree(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads through file modes")
+	}
+	for _, tc := range []struct{ name, cfg, locked string }{
+		{"config mode 000", "[core]\n", "config"},
+		{"no config, .git mode 000", "", "."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetFixture(t)
+			f.cfg.Retention.TmpAgents.Delete = true
+			dir, repo := f.fakeRepo("nix-shell.cfg", "pytest-of-x/pytest-3/t0/child", tc.cfg)
+			locked := filepath.Join(repo, ".git", tc.locked)
+			if err := os.Chmod(locked, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+			if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, "config unreadable") {
+				t.Fatalf("tree not kept: %+v", tg)
+			}
+			f.cleanup()
+			if !pathExists(dir) {
+				t.Fatal("tree with an unreadable config removed")
+			}
+		})
+	}
+}
+
+func TestRetentionLogsOneGitCustodySummaryAPass(t *testing.T) {
+	f := newRetFixture(t)
+	f.cfg.Retention.TmpAgents.Delete = true
+	const remote = "[remote \"origin\"]\n"
+	f.fakeRepo("nix-shell.r1", "pytest-of-x/pytest-3/t0/child", remote)
+	f.fakeRepo("nix-shell.r2", "pytest-of-x/pytest-3/t0/child", remote)
+	f.fakeRepo("nix-shell.o1", "scratch/checkout", "")
+	f.fakeRepo("nix-shell.go", "pytest-of-x/pytest-3/t0/child", "")
+	pass := func() string {
+		var buf bytes.Buffer
+		f.plugin.lastRun = time.Time{}
+		f.plugin.Cleanup(context.Background(), LevelNone, f.cfg, slog.New(slog.NewTextHandler(&buf, nil)))
+		return buf.String()
+	}
+	out := pass()
+	if n := strings.Count(out, "Git custody"); n != 1 {
+		t.Fatalf("%d Git custody lines, want 1:\n%s", n, out)
+	}
+	if want := `trees=3 reasons="a remote is configured: 2; not under a fixture parent pytest-of-*: 1"`; !strings.Contains(out, want) {
+		t.Fatalf("summary lacks %s:\n%s", want, out)
+	}
+	for _, name := range []string{"r1", "r2", "o1"} {
+		if err := os.RemoveAll(filepath.Join(f.root, "nix-shell."+name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if out := pass(); strings.Contains(out, "Git custody") {
+		t.Fatalf("summary logged with nothing kept:\n%s", out)
+	}
 }

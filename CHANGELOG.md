@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Changed
+
+- **A pytest fixture `.git` with no config file no longer keeps its stale
+  `nix-shell.*` tree (TIN-5770, under the TIN-7495 ruling for remote-less
+  fixtures).** The check called a missing config "unreadable" and kept the
+  tree. On petting-zoo-mini on December 26, 2026 that alone held 158 stale
+  trees, 3.45 GiB. All 8,046 such folders there sat in numbered runs, and
+  8,045 of them were empty or held only a `HEAD`. A missing config now counts
+  as remote-less inside `pytest-of-<user>/pytest-<N>/` when `remotes/`,
+  `branches/`, `refs/remotes/` and `packed-refs` name no remote either. The
+  pressure pass uses the same rule. A tree that also holds a repository with a
+  remote still stays unless `fixture_repos_with_remote` is set. That is 155
+  more trees there, 14.73 GiB.
+- **A fixture config that is a symlink or a directory keeps the tree.** A
+  symlinked config was followed before. A permission or I/O error keeps the
+  tree, as before.
+
+### Added
+
+- **One info line a pass says why Git custody kept trees (TIN-5770).** It
+  gives a count per reason. Each tree's own reason stays at debug level.
+
 ## [0.5.5] - 2026-12-17
 
 ### Added
