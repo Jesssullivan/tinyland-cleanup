@@ -674,9 +674,9 @@ var (
 //   - a config that is a regular file with no [include] section, and no
 //     [remote] section unless allowRemote is set (fixture_repos_with_remote,
 //     operator ruling TIN-5770 2026-12-17), read directly;
-//   - or no config at all, inside a numbered pytest run and with no trace of
-//     a remote elsewhere in the .git (see gitRemoteTrace). Tests write such
-//     fakes by hand. Any other failure to read the config keeps the tree;
+//   - or no config at all, inside a numbered pytest run and with nothing in
+//     the .git but a HEAD (see isHandMadeGit). Tests write such fakes by
+//     hand. Any other failure to read the config keeps the tree;
 //   - no linked work trees (.git/worktrees), no commondir, no
 //     config.worktree and no core.worktree;
 //   - with allowRemote, inside a numbered pytest run (pytest-of-*/pytest-N/),
@@ -718,8 +718,8 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 		if !inPytestRun(elems) {
 			return "config missing outside a numbered pytest run"
 		}
-		if trace := gitRemoteTrace(gitPath); trace != "" {
-			return "config missing but " + trace
+		if !isHandMadeGit(gitPath) {
+			return "config missing but .git holds more than a HEAD"
 		}
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
@@ -789,24 +789,29 @@ func inPytestRun(elems []string) bool {
 	return false
 }
 
-// gitRemoteTrace names a sign of a remote that a .git without a config still
-// carries: a remote defined in the legacy remotes/ or branches/ directory, or
-// a remote-tracking ref. A place that cannot be read counts as a sign.
-func gitRemoteTrace(gitPath string) string {
-	for _, dir := range []string{"remotes", "branches", "refs/remotes"} {
-		entries, err := os.ReadDir(filepath.Join(gitPath, dir))
-		if len(entries) > 0 || (err != nil && !errors.Is(err, fs.ErrNotExist)) {
-			return dir + " names a remote or is unreadable"
+// isHandMadeGit reports whether a .git without a config is a fake a test made
+// by hand: empty, or a HEAD file and an empty objects directory at most. Such
+// a .git holds no commit, ref, remote or submodule. Anything more may be a
+// repository that lost its config or a clone that has not written it yet. A
+// list of what may be there also covers ref formats and folders that a list
+// of remote traces would miss (reftable, modules, a mirror's own refs).
+func isHandMadeGit(gitPath string) bool {
+	entries, err := os.ReadDir(gitPath)
+	if err != nil {
+		return false
+	}
+	for _, e := range entries {
+		switch {
+		case e.Name() == "HEAD" && e.Type().IsRegular():
+		case e.Name() == "objects" && e.IsDir():
+			if inside, err := os.ReadDir(filepath.Join(gitPath, "objects")); err != nil || len(inside) > 0 {
+				return false
+			}
+		default:
+			return false
 		}
 	}
-	raw, err := os.ReadFile(filepath.Join(gitPath, "packed-refs"))
-	if err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return "packed-refs is unreadable"
-	}
-	if strings.Contains(string(raw), " refs/remotes/") {
-		return "packed-refs names a remote"
-	}
-	return ""
+	return true
 }
 
 // gitCustodySummary counts the trees kept for Git custody by reason, the most

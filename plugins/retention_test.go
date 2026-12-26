@@ -822,6 +822,7 @@ func TestRetentionFixtureConfigMissingOrPresent(t *testing.T) {
 		noRemote = "[core]\n\tbare = false\n"
 		remote   = noRemote + "[remote \"origin\"]\n\turl = https://example.invalid/o/child.git\n"
 		inRun    = "pytest-of-x/pytest-3/t0/child"
+		more     = "config missing but .git holds more than a HEAD"
 	)
 	symlink := func(t *testing.T, target, link string) {
 		t.Helper()
@@ -836,6 +837,13 @@ func TestRetentionFixtureConfigMissingOrPresent(t *testing.T) {
 				t.Fatal(err)
 			}
 			retAppend(t, path, text)
+		}
+	}
+	mkdir := func(rel string) func(*testing.T, string) {
+		return func(t *testing.T, repo string) {
+			if err := os.MkdirAll(filepath.Join(repo, ".git", rel), 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 	for _, tc := range []struct {
@@ -857,15 +865,34 @@ func TestRetentionFixtureConfigMissingOrPresent(t *testing.T) {
 		{name: "missing with a name that is not a run number", rel: "pytest-of-x/pytest-3x/t0/child", want: "config missing outside a numbered pytest run"},
 		{name: "missing with no user in the name", rel: "pytest-of-/pytest-3/t0/child", want: "config missing outside a numbered pytest run"},
 		{name: "missing at the run folder itself", rel: "pytest-of-x/pytest-3", want: "config missing outside a numbered pytest run"},
-		// No config, and the .git still points elsewhere.
-		{name: "missing with a legacy remotes file", rel: inRun, setup: write("remotes/origin", "URL: https://example.invalid/o/r.git\n"), want: "config missing but remotes"},
-		{name: "missing with a legacy branches file", rel: inRun, setup: write("branches/origin", "https://example.invalid/o/r.git\n"), want: "config missing but branches"},
-		{name: "missing with a remote-tracking ref", rel: inRun, setup: write("refs/remotes/origin/main", "0\n"), want: "config missing but refs/remotes"},
-		{name: "missing with a packed remote-tracking ref", rel: inRun, setup: write("packed-refs", "0123 refs/remotes/origin/main\n"), want: "config missing but packed-refs"},
-		{name: "missing with packed local refs only", rel: inRun, setup: write("packed-refs", "0123 refs/heads/main\n")},
-		{name: "missing with a commondir", rel: inRun, setup: write("commondir", "/elsewhere\n"), want: "commondir"},
-		{name: "missing with a config.worktree", rel: inRun, setup: write("config.worktree", "[core]\n"), want: "config.worktree"},
-		{name: "missing with a linked work tree", rel: inRun, setup: write("worktrees/wt/gitdir", "/elsewhere/.git\n"), want: "linked work trees"},
+		// No config, and what else the .git holds.
+		{name: "missing with an empty .git", rel: inRun, setup: func(t *testing.T, repo string) {
+			if err := os.Remove(filepath.Join(repo, ".git", "HEAD")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "missing with an empty objects folder", rel: inRun, setup: mkdir("objects")},
+		{name: "missing with an objects subfolder", rel: inRun, setup: mkdir("objects/pack"), want: more},
+		{name: "missing with an object", rel: inRun, setup: write("objects/ab/cdef", "x"), want: more},
+		{name: "missing with objects as a file", rel: inRun, setup: write("objects", "x"), want: more},
+		{name: "missing with a config not yet in place", rel: inRun, setup: write("config.lock", ""), want: more},
+		{name: "missing with only the clone template copied", rel: inRun, setup: write("hooks/pre-push.sample", "x"), want: more},
+		{name: "missing with an index", rel: inRun, setup: write("index", "x"), want: more},
+		{name: "missing with a legacy remotes file", rel: inRun, setup: write("remotes/origin", "URL: https://example.invalid/o/r.git\n"), want: more},
+		{name: "missing with a remote-tracking ref", rel: inRun, setup: write("refs/remotes/origin/main", "0\n"), want: more},
+		{name: "missing with packed refs", rel: inRun, setup: write("packed-refs", "0123 refs/heads/main\n"), want: more},
+		{name: "missing with a reftable", rel: inRun, setup: write("reftable/tables.list", "x\n"), want: more},
+		{name: "missing with a submodule repository", rel: inRun, setup: write("modules/sub/config", remote), want: more},
+		{name: "missing with a commondir", rel: inRun, setup: write("commondir", "/elsewhere\n"), want: more},
+		{name: "missing with a config.worktree", rel: inRun, setup: write("config.worktree", "[core]\n"), want: more},
+		{name: "missing with a linked work tree", rel: inRun, setup: write("worktrees/wt/gitdir", "/elsewhere/.git\n"), want: more},
+		{name: "missing with a symlinked HEAD", rel: inRun, setup: func(t *testing.T, repo string) {
+			head := filepath.Join(repo, ".git", "HEAD")
+			if err := os.Remove(head); err != nil {
+				t.Fatal(err)
+			}
+			symlink(t, "refs/heads/main", head)
+		}, want: more},
 		{name: "missing beside a repository with a remote", rel: inRun, setup: func(t *testing.T, repo string) {
 			retAppend(t, filepath.Join(repo, "x"), "")
 			sibling := filepath.Join(filepath.Dir(repo), "sibling", ".git")
@@ -926,6 +953,63 @@ func TestRetentionFixtureConfigMissingOrPresent(t *testing.T) {
 			f.cleanup()
 			if pathExists(dir) != (tc.want != "") {
 				t.Fatalf("tree present=%t, want keep reason %q", pathExists(dir), tc.want)
+			}
+		})
+	}
+}
+
+// A repository that Git made keeps its tree when its config is gone, whatever
+// its kind and ref format. None of them needs to show a remote.
+func TestRetentionKeepsARealRepositoryThatLostItsConfig(t *testing.T) {
+	git := gitOrSkip(t)
+	const run = "pytest-of-x/pytest-3/t0"
+	commit := func(t *testing.T, repo string) {
+		retGit(t, git, repo, "add", ".")
+		retGit(t, git, repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "x")
+	}
+	for _, tc := range []struct {
+		name string
+		make func(t *testing.T, up, repo string)
+	}{
+		{"new repository", func(t *testing.T, _, repo string) { retGit(t, git, "", "init", "-q", repo) }},
+		{"local commit", func(t *testing.T, _, repo string) {
+			retGit(t, git, "", "init", "-q", repo)
+			retAppend(t, filepath.Join(repo, "work.txt"), "unpushed\n")
+			commit(t, repo)
+		}},
+		{"clone", func(t *testing.T, up, repo string) { retGit(t, git, "", "clone", "-q", up, repo) }},
+		{"mirror clone", func(t *testing.T, up, repo string) {
+			retGit(t, git, "", "clone", "-q", "--mirror", up, filepath.Join(repo, ".git"))
+		}},
+		{"reftable clone", func(t *testing.T, up, repo string) {
+			if out, err := exec.Command(git, "init", "-q", "--ref-format=reftable", filepath.Join(t.TempDir(), "probe")).CombinedOutput(); err != nil {
+				t.Skipf("git has no reftable: %s", out)
+			}
+			retGit(t, git, "", "clone", "-q", "--ref-format=reftable", up, repo)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRetFixture(t)
+			f.cfg.Retention.TmpAgents.Delete = true
+			up := filepath.Join(t.TempDir(), "up")
+			retGit(t, git, "", "init", "-q", up)
+			retAppend(t, filepath.Join(up, "a"), "a\n")
+			commit(t, up)
+			dir := filepath.Join(f.root, "nix-shell.real")
+			repo := filepath.Join(dir, run, "repo")
+			if err := os.MkdirAll(filepath.Dir(repo), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			tc.make(t, up, repo)
+			if err := os.Remove(filepath.Join(repo, ".git", "config")); err != nil {
+				t.Fatal(err)
+			}
+			if tg := retTarget(t, f.plan(), dir); !tg.Protected || !strings.Contains(tg.Reason, "config missing but") {
+				t.Fatalf("repository without its config not kept: %+v", tg)
+			}
+			f.cleanup()
+			if !pathExists(filepath.Join(repo, ".git")) {
+				t.Fatal("repository without its config removed")
 			}
 		})
 	}

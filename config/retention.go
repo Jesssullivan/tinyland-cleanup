@@ -69,7 +69,8 @@ type RetentionTmpAgentsConfig struct {
 	// below which a .git directory with no remote, no include and no linked
 	// work trees is a test fixture that may go with its stale tree
 	// (operator ruling TIN-7495 2026-10-29). Empty keeps every .git. A .git
-	// with no config file counts only inside pytest-of-<user>/pytest-<N>/.
+	// with no config file counts only inside pytest-of-<user>/pytest-<N>/
+	// and only when it holds no more than a HEAD and an empty objects.
 	FixtureRepoParents []string `yaml:"fixture_repo_parents"`
 	// FixtureReposWithRemote lets a fixture repository go with its stale tree
 	// even when its config names a remote (default false; operator ruling

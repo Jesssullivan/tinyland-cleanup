@@ -216,8 +216,9 @@ immediately before removal:
   `tmp_agents.fixture_repo_parents` (default `pytest-of-*`) whose config has
   no `[remote]` and no `[include]` section and that has no linked work trees.
   A `.git` with no config file at all counts too, but only inside a numbered
-  run (`pytest-of-<user>/pytest-<N>/`) and with nothing in `remotes/`,
-  `branches/` or `refs/remotes/` and no remote-tracking ref in `packed-refs`.
+  run (`pytest-of-<user>/pytest-<N>/`) and only when it is empty or holds no
+  more than a `HEAD` file and an empty `objects/`. With anything else inside it
+  may be a repository that lost its config, or a clone still being made.
   A config that is there but cannot be read, or is not a regular file (a
   symlink, a directory), keeps the tree.
   A `.git` file, a remote, a repository anywhere else, or an empty
