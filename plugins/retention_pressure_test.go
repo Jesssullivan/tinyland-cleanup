@@ -118,6 +118,17 @@ func TestRetentionPressureIgnoresTheRemoteAllowance(t *testing.T) {
 	f.want("job-plain")
 }
 
+// The pressure pass uses the same fixture rule, so a hand-made .git with no
+// config goes from a numbered pytest run and stays anywhere else.
+func TestRetentionPressureMissingConfig(t *testing.T) {
+	f := newPressureFixture(t)
+	f.fakeRepo("nix-shell.run", "pytest-of-x/pytest-3/t0/child", "")
+	f.fakeRepo("nix-shell.user-only", "pytest-of-x/work/t0/child", "")
+	f.fakeRepo("nix-shell.outside", "scratch/checkout", "")
+	f.run()
+	f.want("nix-shell.run")
+}
+
 func TestRetentionPressureIdleUnderUsedPercent(t *testing.T) {
 	f := newPressureFixture(t)
 	f.used = 80 * pfGiB
