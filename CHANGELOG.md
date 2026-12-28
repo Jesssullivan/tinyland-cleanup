@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.6] - 2026-12-28
+
 ### Fixed
 
 - **One unreadable pod process no longer stops every deleting lane

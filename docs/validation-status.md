@@ -1,6 +1,30 @@
 # Validation status
 
-Updated: 2026-12-17
+Updated: 2026-12-28
+
+## v0.5.6 (TIN-7495)
+
+- **Scope:** #192 and #193, the two changes on main since v0.5.5. An
+  unreadable process blocks only what it could be using when the kernel
+  proves it is in a pod. Every inventory reads what other mount namespaces
+  have mounted. `nix-develop-*` can join `retention.tmp_agents.name_globs`.
+  New keys `disk_used_percent` and `disk_stop_percent` of the pressure pass,
+  off by default.
+- **Validated on Linux** (sting, x86_64, Go 1.27.4) at the #193 head
+  5cadb757: `go test ./...` passed but for
+  `TestHomeLanesStaleWorkRecheckAsksGitAgain`, which passed alone with a
+  temp folder on a volume with under 30 GiB free. 58 safety checks were
+  removed one at a time. For 55 of them a test failed. One of the other
+  three decided nothing and was dropped. Two only renew the inventory sooner.
+- **Host run, dry run only:** on sting, 2026-12-28, with a binary built from
+  0d7c022c, the new keys on and every delete flag off. The pressure pass
+  would remove 29,920 entries, 14.5 GiB. The 24 hour rule would remove 13,849
+  folders, 0.98 GiB. The two overlap.
+- **The release commit** changes only the version strings, this file and
+  the changelog.
+- **Not validated:** an apply-mode run on any host, CI, the Bazel and Nix
+  builds, the release workflow and a Darwin test run. `go vet` passed for
+  Darwin at 5cadb757.
 
 ## v0.5.5 (TIN-5770)
 
