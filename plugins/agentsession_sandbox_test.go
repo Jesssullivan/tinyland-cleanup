@@ -27,6 +27,11 @@ func TestSandboxPackageCopyIsNoSession(t *testing.T) {
 		session bool
 	}{
 		"links into the execroot": {change: func(*testing.T, string, string) {}},
+		"an output base with no server directory": {change: func(t *testing.T, base, _ string) {
+			if err := os.Remove(filepath.Join(base, "server")); err != nil {
+				t.Fatal(err)
+			}
+		}},
 		"a regular file inside": {change: func(t *testing.T, _, pkg string) {
 			bbWrite(t, filepath.Join(pkg, ".claude", "notes.md"), 8)
 		}, session: true},

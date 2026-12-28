@@ -514,7 +514,7 @@ func agentSessionPackageCopy(path string) bool {
 
 // agentSessionSandboxLinks reports a package copy that Bazel's symlink sandbox
 // laid out: path is <base>/sandbox/.../execroot/.../<pkg>/<name> in an output
-// base that passes bbIsGeneratedOutputBase, and the package.json and
+// base (bbHasOutputBaseLayout, server directory or not), and the package.json and
 // everything under path are directories and links only. Each link must be one
 // Bazel writes: absolute, into <base>/execroot, and to the same file of the
 // same package (the part from the last node_modules on is equal). Such a tree
@@ -523,7 +523,7 @@ func agentSessionPackageCopy(path string) bool {
 func agentSessionSandboxLinks(path string) bool {
 	base := ""
 	for q := filepath.Dir(path); q != "/" && q != "."; q = filepath.Dir(q) {
-		if filepath.Base(q) == "sandbox" && bbIsGeneratedOutputBase(filepath.Dir(q)) {
+		if filepath.Base(q) == "sandbox" && bbHasOutputBaseLayout(filepath.Dir(q), "execroot", "external") {
 			base = filepath.Dir(q)
 			break
 		}
@@ -580,7 +580,14 @@ func agentSessionExternalCopy(path string) bool {
 // seat directory that merely holds repositories named execroot or server
 // and a lock file does not qualify.
 func bbIsGeneratedOutputBase(dir string) bool {
-	for _, d := range []string{"execroot", "external", "server"} {
+	return bbHasOutputBaseLayout(dir, "execroot", "external", "server")
+}
+
+// bbHasOutputBaseLayout is that structure with the directories named. A base
+// can lack server: four idle ones on sting did on 2026-12-28. Only the
+// link-mirror shape, which holds no data, passes without it.
+func bbHasOutputBaseLayout(dir string, dirs ...string) bool {
+	for _, d := range dirs {
 		if !bbIsRealDir(filepath.Join(dir, d)) {
 			return false
 		}
