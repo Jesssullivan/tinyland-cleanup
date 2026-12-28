@@ -78,7 +78,7 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 		a.procs = append(a.procs, bbProc{pid: pid, cmdline: cmdline, start: start})
 		if len(opts.EnvVars) > 0 && err == nil {
 			if env, eerr := darwinProcessEnv(pid); eerr == nil {
-				bbIndexEnviron(a, pid, env, opts)
+				bbIndexEnviron(a.indexer(opts.Within), pid, env, opts)
 			}
 		}
 	}

@@ -452,7 +452,8 @@ func isAgentSessionDir(path string) bool {
 //     one; a clone placed there has one). cytoscape@3.34.1, nanoid@3.3.12,
 //     resolve@1.22.12 and dockerode@4.0.10 each publish
 //     .claude/settings.local.json, so a package copy may hold settings but
-//     no session data (agentSessionStrongSignatures);
+//     no session data (agentSessionStrongSignatures). In a Bazel sandbox the
+//     same package is a mirror of links (agentSessionSandboxLinks);
 //   - a fetched external repository's own .claude (agentSessionExternalCopy):
 //     path is <base>/external/<repo>/.claude in an output base that passes
 //     bbIsGeneratedOutputBase, <repo> and external/ are real directories
@@ -471,6 +472,10 @@ func isAgentSessionDir(path string) bool {
 // pin a new base the same way. Independent review 2026-10-19 (two rounds of
 // honey probes) narrowed the exception to these shapes.
 //
+// Lab sting 2026-12-28: 18 idle bases were kept for the same packages
+// (resolve, pprof-format, cytoscape, @zenuml/core) under
+// sandbox/sandbox_stash/, where package.json is a link and not a file.
+//
 // Only the path as given is judged. deniedBelow also judges the
 // symlink-resolved path, so a node_modules or external entry that links into
 // a real working tree stays denied at its physical path; walks never follow
@@ -488,7 +493,8 @@ func agentSessionGeneratedCopy(path string) bool {
 
 // agentSessionPackageCopy reports the npm package shape:
 // .../node_modules/<pkg>/<name> or .../node_modules/@<scope>/<pkg>/<name>,
-// where <pkg> is a real directory holding a package.json and no .git.
+// where <pkg> is a real directory holding a package.json and no .git. The
+// package.json is a regular file, or a link in a Bazel sandbox mirror.
 func agentSessionPackageCopy(path string) bool {
 	pkg := filepath.Dir(path)
 	name := filepath.Base(pkg)
@@ -502,8 +508,52 @@ func agentSessionPackageCopy(path string) bool {
 	if filepath.Base(parent) != "node_modules" {
 		return false
 	}
-	return bbIsRealDir(pkg) && bbIsRegular(filepath.Join(pkg, "package.json")) &&
-		!bbExistsLstat(filepath.Join(pkg, ".git"))
+	return bbIsRealDir(pkg) && !bbExistsLstat(filepath.Join(pkg, ".git")) &&
+		(bbIsRegular(filepath.Join(pkg, "package.json")) || agentSessionSandboxLinks(path))
+}
+
+// agentSessionSandboxLinks reports a package copy that Bazel's symlink sandbox
+// laid out: path is <base>/sandbox/.../execroot/.../<pkg>/<name> in an output
+// base (bbHasOutputBaseLayout, server directory or not), and the package.json and
+// everything under path are directories and links only. Each link must be one
+// Bazel writes: absolute, into <base>/execroot, and to the same file of the
+// same package (the part from the last node_modules on is equal). Such a tree
+// holds no data of its own. One regular file, or a link anywhere else, and it
+// is not a mirror.
+func agentSessionSandboxLinks(path string) bool {
+	base := ""
+	for q := filepath.Dir(path); q != "/" && q != "."; q = filepath.Dir(q) {
+		if filepath.Base(q) == "sandbox" && bbHasOutputBaseLayout(filepath.Dir(q), "execroot", "external") {
+			base = filepath.Dir(q)
+			break
+		}
+	}
+	if base == "" || !strings.Contains(strings.TrimPrefix(path, base), "/execroot/") {
+		return false
+	}
+	mirrors := func(link string) bool {
+		target, err := os.Readlink(link)
+		i := strings.LastIndex(link, "/node_modules/")
+		return err == nil && i >= 0 && target == filepath.Clean(target) && strings.HasSuffix(target, link[i:]) &&
+			(bbUnder(target, filepath.Join(base, "execroot")) || bbUnder(target, filepath.Join(resolvedOrSelf(base), "execroot")))
+	}
+	if !mirrors(filepath.Join(filepath.Dir(path), "package.json")) || !bbIsRealDir(path) {
+		return false
+	}
+	n := 0
+	err := filepath.WalkDir(path, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if n++; n > agentSessionSignatureScanLimit {
+			return fs.ErrInvalid
+		}
+		if d.IsDir() || (d.Type()&fs.ModeSymlink != 0 && mirrors(p)) {
+			return nil
+		}
+		return fs.ErrInvalid
+	})
+	return err == nil
 }
 
 // agentSessionExternalCopy reports <base>/external/<repo>/.claude in an
@@ -530,7 +580,14 @@ func agentSessionExternalCopy(path string) bool {
 // seat directory that merely holds repositories named execroot or server
 // and a lock file does not qualify.
 func bbIsGeneratedOutputBase(dir string) bool {
-	for _, d := range []string{"execroot", "external", "server"} {
+	return bbHasOutputBaseLayout(dir, "execroot", "external", "server")
+}
+
+// bbHasOutputBaseLayout is that structure with the directories named. A base
+// can lack server: four idle ones on sting did on 2026-12-28. Only the
+// link-mirror shape, which holds no data, passes without it.
+func bbHasOutputBaseLayout(dir string, dirs ...string) bool {
+	for _, d := range dirs {
 		if !bbIsRealDir(filepath.Join(dir, d)) {
 			return false
 		}

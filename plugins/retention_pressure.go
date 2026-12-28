@@ -12,16 +12,23 @@ package plugins
 //
 // The pass reads statfs on each tmp_agents root every daemon cycle. When the
 // root's volume is at or over pressure.used_percent, or under the
-// free_space_floor, it removes unheld entries oldest first whose newest
+// free_space_floor, or the disk under it is at or over
+// pressure.disk_used_percent, it removes unheld entries oldest first whose newest
 // change is older than pressure.max_age, re-reading statfs after each
-// removal, until the volume is under stop_percent and over the floor.
+// removal, until the volume is under stop_percent and over the floor, and a
+// disk that started the pass is under disk_stop_percent.
+//
+// The disk has its own reading because a root with an XFS project quota
+// reports the quota as its size: on December 28, 2026 sting's root read 79
+// percent of its 384 GiB quota while the disk was 95 percent full.
 //
 // It keeps an entry when:
 //
 //   - it is a mount point: its device is not the root's;
 //   - the base tmp_agents guards keep it: the agent-session deny, another
 //     user, dev_artifacts.protect_paths, a mount crossing, a non-fixture
-//     .git, Git custody, the walk bound, an agent-session directory inside;
+//     .git, a bare repository, Git custody, the walk bound, an agent-session
+//     directory inside;
 //   - a live process has a cwd, open file, mapping, executable or command
 //     line under it, or a TMPDIR, TMP, TEMP, TEMPDIR or NIX_BUILD_TOP value
 //     in its exec-time environment pointing inside it;
@@ -29,7 +36,8 @@ package plugins
 //   - a Nix GC root in gcroots/auto points inside it (read once per pass);
 //   - it holds .tinyland-keep or a keep_if_contains match;
 //   - it is a nix-shell.* directory that may be the TMPDIR of a live
-//     interactive `nix develop` shell (see pressureShells);
+//     interactive `nix develop` shell (see pressureShells), or a
+//     nix-develop-* directory whose shell still runs (see developOwner);
 //   - the inventory is incomplete, which keeps every entry.
 //
 // The walk stops at the first entry newer than max_age, so a young tree
@@ -43,6 +51,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -62,7 +71,7 @@ const (
 // retentionPressureEnvVars are the exec-time environment values that hold a
 // temp tree in the pressure pass. nix develop's rc script sets NIX_BUILD_TOP
 // to the same tree as TMPDIR.
-var retentionPressureEnvVars = []string{"TMPDIR", "TMP", "TEMP", "TEMPDIR", "NIX_BUILD_TOP"}
+var retentionPressureEnvVars = append([]string{"NIX_BUILD_TOP"}, retentionEnvVars...)
 
 // pressureDue reports whether pressure.interval has passed since the last
 // pass on root, and records this pass when it has.
@@ -99,8 +108,32 @@ func usedPercent(u bbUsage) float64 {
 	return float64(u.BytesUsed) * 100 / float64(u.BytesTotal)
 }
 
+// diskUsage reads the file system that holds root at its mount point. The
+// root itself may carry a project quota, which statfs reports as the size.
+func (p *RetentionPlugin) diskUsage(root string) (bbUsage, error) {
+	list := p.mountPoints
+	if list == nil {
+		list = bbMountPoints
+	}
+	points, err := list()
+	if err != nil {
+		return bbUsage{}, err
+	}
+	real, best := resolvedOrSelf(root), ""
+	for _, m := range points {
+		if bbUnder(real, m) && len(m) > len(best) {
+			best = m
+		}
+	}
+	if best == "" {
+		return bbUsage{}, errors.New("no mount point found above it")
+	}
+	return p.usage(best)
+}
+
 // pressureCycle runs the pressure pass on every tmp_agents root whose volume
-// is over used_percent or under the floor. With apply false it plans only:
+// is over used_percent or under the floor, or whose disk is over
+// disk_used_percent. With apply false it plans only:
 // it ignores the interval and projects the volume's use from the planned
 // removals.
 func (p *RetentionPlugin) pressureCycle(ctx context.Context, cfg *config.Config, apply bool, logger *slog.Logger) retentionPressureResult {
@@ -119,6 +152,10 @@ func (p *RetentionPlugin) pressureCycle(ctx context.Context, cfg *config.Config,
 	stop := pc.StopPercent
 	if stop <= 0 {
 		stop = pc.UsedPercent
+	}
+	diskStop := pc.DiskStopPercent
+	if diskStop <= 0 {
+		diskStop = pc.DiskUsedPercent
 	}
 	fc := cfg.Retention.FreeSpaceFloor
 	floorOn := fc.Enabled && fc.FloorGiB > 0
@@ -145,7 +182,18 @@ func (p *RetentionPlugin) pressureCycle(ctx context.Context, cfg *config.Config,
 		}
 		key := "tmp_agents.pressure." + root
 		res.metadata[key] = fmt.Sprintf("used_percent=%.1f free_bytes=%d used_trigger=%.1f stop_percent=%.1f below_floor=%t", usedPercent(u), free, pc.UsedPercent, stop, breach)
-		if usedPercent(u) < pc.UsedPercent && !breach {
+		var disk bbUsage
+		diskFull := false
+		if pc.DiskUsedPercent > 0 {
+			if disk, err = p.diskUsage(root); err != nil {
+				res.warnings = append(res.warnings, fmt.Sprintf("tmp_agents.pressure: the disk under %s is unreadable: %v", root, err))
+			} else {
+				diskFull = usedPercent(disk) >= pc.DiskUsedPercent
+				res.metadata[key+".disk"] = fmt.Sprintf("used_percent=%.1f free_bytes=%d used_trigger=%.1f stop_percent=%.1f", usedPercent(disk), disk.BytesTotal-disk.BytesUsed, pc.DiskUsedPercent, diskStop)
+			}
+		}
+		rootFull := usedPercent(u) >= pc.UsedPercent || breach
+		if !rootFull && !diskFull {
 			continue
 		}
 		if apply && !breach && !p.pressureDue(root, interval) {
@@ -156,11 +204,14 @@ func (p *RetentionPlugin) pressureCycle(ctx context.Context, cfg *config.Config,
 			res.warnings = append(res.warnings, "tmp_agents.pressure: "+root+": "+why)
 			continue
 		}
-		done := func(cur bbUsage) bool {
-			f := cur.BytesTotal - cur.BytesUsed
-			return usedPercent(cur) < stop && (!floorOn || f >= floor)
+		// Each condition that started the pass has to clear.
+		vol := pressureVolume{root: u, disk: disk, diskRead: diskFull}
+		done := func(v pressureVolume) bool {
+			f := v.root.BytesTotal - v.root.BytesUsed
+			return (!rootFull || (usedPercent(v.root) < stop && (!floorOn || f >= floor))) &&
+				(!diskFull || usedPercent(v.disk) < diskStop)
 		}
-		p.pressureRoot(ctx, cfg, root, u, maxAge, done, apply, logger, &res)
+		p.pressureRoot(ctx, cfg, root, vol, maxAge, done, apply, logger, &res)
 	}
 	return res
 }
@@ -180,6 +231,20 @@ func (p *RetentionPlugin) pressureRootRefused(cfg *config.Config, root string) s
 		}
 	}
 	return ""
+}
+
+// pressureVolume is the state a pass works on: the root's volume and, when a
+// full disk started the pass, the disk under it.
+type pressureVolume struct {
+	root, disk bbUsage
+	diskRead   bool
+}
+
+// freed is the state as if bytes had gone.
+func (v pressureVolume) freed(bytes int64) pressureVolume {
+	v.root.BytesUsed -= min(v.root.BytesUsed, uint64(bytes))
+	v.disk.BytesUsed -= min(v.disk.BytesUsed, uint64(bytes))
+	return v
 }
 
 // pressureView is what one decision reads besides the entry itself.
@@ -236,7 +301,7 @@ func (p *RetentionPlugin) gcrootsAutoDir() string {
 	return retentionGCRootsAuto
 }
 
-func (p *RetentionPlugin) pressureRoot(ctx context.Context, cfg *config.Config, root string, u bbUsage, maxAge time.Duration, done func(bbUsage) bool, apply bool, logger *slog.Logger, res *retentionPressureResult) {
+func (p *RetentionPlugin) pressureRoot(ctx context.Context, cfg *config.Config, root string, vol pressureVolume, maxAge time.Duration, done func(pressureVolume) bool, apply bool, logger *slog.Logger, res *retentionPressureResult) {
 	tc := cfg.Retention.TmpAgents
 	pc := tc.Pressure
 	key := "tmp_agents.pressure." + root
@@ -253,7 +318,7 @@ func (p *RetentionPlugin) pressureRoot(ctx context.Context, cfg *config.Config, 
 	}
 	deny := newAgentSessionDeny(p.home, p.uid, p.tmpdir, cfg.AgentSession.ExtraPaths, nil)
 	git := newDevArtifactGitTracker()
-	cur := u
+	cur := vol
 	walked, removed, eligible := 0, 0, 0
 	freshAt := p.clock()
 	stopped := "entries exhausted"
@@ -264,6 +329,9 @@ func (p *RetentionPlugin) pressureRoot(ctx context.Context, cfg *config.Config, 
 		}
 		if done(cur) {
 			stopped = "volume under stop_percent and over the floor"
+			if vol.diskRead {
+				stopped = "volume and disk under their stop percents and over the floor"
+			}
 			break
 		}
 		if !p.pressureCandidate(pc, tc.NameGlobs, e) {
@@ -285,7 +353,7 @@ func (p *RetentionPlugin) pressureRoot(ctx context.Context, cfg *config.Config, 
 		eligible++
 		if !apply || t.Action != "delete" {
 			// A plan, or report only: project the volume as if it went.
-			cur.BytesUsed -= min(cur.BytesUsed, uint64(t.Bytes))
+			cur = cur.freed(t.Bytes)
 			continue
 		}
 		if p.clock().Sub(freshAt) > retentionActivityMaxAge {
@@ -307,6 +375,15 @@ func (p *RetentionPlugin) pressureRoot(ctx context.Context, cfg *config.Config, 
 		if cur2, err := os.Lstat(e.path); err != nil || !os.SameFile(e.info, cur2) {
 			continue
 		}
+		if why := view.activity.arrived(ctx, e.path); why != "" {
+			if logger != nil {
+				logger.Info("retention pressure keeps entry at removal time", "path", e.path, "reason", why)
+			}
+			if view.activity.complete() != "" {
+				freshAt = time.Time{} // take a whole inventory before the next one
+			}
+			continue
+		}
 		if err := p.remove(e.path); err != nil {
 			if logger != nil {
 				logger.Warn("retention pressure could not remove entry", "path", e.path, "error", err)
@@ -318,17 +395,25 @@ func (p *RetentionPlugin) pressureRoot(ctx context.Context, cfg *config.Config, 
 		res.items++
 		if logger != nil {
 			logger.Info("retention pressure removed entry", "path", e.path, "bytes", t.Bytes, "max_age", formatDevArtifactAge(maxAge),
-				"used_percent", fmt.Sprintf("%.1f", usedPercent(cur)))
+				"used_percent", fmt.Sprintf("%.1f", usedPercent(cur.root)))
 		}
 		if nu, err := p.usage(root); err == nil {
-			cur = nu
+			cur.root = nu
+		}
+		if vol.diskRead {
+			if nu, err := p.diskUsage(root); err == nil {
+				cur.disk = nu
+			}
 		}
 	}
 	res.metadata[key+".walked"] = fmt.Sprint(walked)
 	res.metadata[key+".eligible_count"] = fmt.Sprint(eligible)
 	res.metadata[key+".removed_count"] = fmt.Sprint(removed)
 	res.metadata[key+".stopped"] = stopped
-	res.metadata[key+".used_percent_after"] = fmt.Sprintf("%.1f", usedPercent(cur))
+	res.metadata[key+".used_percent_after"] = fmt.Sprintf("%.1f", usedPercent(cur.root))
+	if vol.diskRead {
+		res.metadata[key+".disk_used_percent_after"] = fmt.Sprintf("%.1f", usedPercent(cur.disk))
+	}
 }
 
 // pressureCandidate applies the type and name filters.
@@ -398,6 +483,11 @@ func (p *RetentionPlugin) decidePressure(ctx context.Context, cfg *config.Config
 		target.Reason = why
 		return target, false
 	}
+	if why := developOwner(view.activity, e); why != "" {
+		target.Active = true
+		target.Reason = why
+		return target, false
+	}
 
 	now := p.clock()
 	cut := now.Add(-maxAge)
@@ -415,7 +505,8 @@ func (p *RetentionPlugin) decidePressure(ctx context.Context, cfg *config.Config
 		if limit > 0 && stats.entries > limit {
 			return fmt.Errorf("walk bound %d exceeded", limit)
 		}
-		if walked != path && retentionNameMatches(d.Name(), keep) {
+		// A top-level file is judged by its own name, a folder by what it holds.
+		if (walked != path || !d.IsDir()) && retentionNameMatches(d.Name(), keep) {
 			return errors.New("holds keep marker " + d.Name())
 		}
 		if d.Name() == ".git" {
@@ -423,6 +514,9 @@ func (p *RetentionPlugin) decidePressure(ctx context.Context, cfg *config.Config
 				return errors.New("contains a Git repository (.git): Git custody (" + why + ")")
 			}
 			stats.fixtureRepos++
+		}
+		if why := retentionOtherRepo(path, walked, d, cfg.Retention.TmpAgents.FixtureRepoParents, false); why != "" {
+			return errors.New("kept for Git custody: " + why)
 		}
 		if walked != path && d.IsDir() && isAgentSessionDir(walked) {
 			return errors.New("contains agent-session directory " + d.Name() + " (TIN-5268)")
@@ -547,15 +641,7 @@ func pressureShells(a *bbActivity, root string) retentionShells {
 		if rc == "" {
 			continue
 		}
-		dir := filepath.Dir(rc)
-		in := false
-		for _, r := range roots {
-			if dir == r {
-				in = true
-				break
-			}
-		}
-		if !in {
+		if dir := filepath.Dir(rc); !slices.Contains(roots, dir) && !slices.Contains(roots, resolvedOrSelf(dir)) {
 			continue
 		}
 		s := out[root]
@@ -587,11 +673,34 @@ func retentionRcFile(cmdline string) string {
 	return ""
 }
 
-// holds returns why a nix-shell.* entry may belong to a live interactive
+// developOwner returns why a nix-develop-* directory may belong to a live
+// shell, or "". `nix develop` makes the directory as nix-develop-<pid>-<n> and
+// then execs the shell, so the shell, or the command of `nix develop -c`, has
+// that pid and a start time before the directory's. Nothing else shows it: the
+// directory is empty unless the derivation has structured attributes. A pid
+// that was used again started later, unless something changed the directory
+// since, and then the directory is kept.
+func developOwner(a *bbActivity, e tempScanRoot) string {
+	pid, ok := developPID(e.name)
+	if !ok || a == nil {
+		return ""
+	}
+	proc, ok := a.proc(pid)
+	if !ok {
+		return ""
+	}
+	ct, known := changeTime(e.info)
+	if known && !proc.start.IsZero() && proc.start.After(ct.Add(retentionShellSlack)) {
+		return ""
+	}
+	return fmt.Sprintf("may belong to the running nix develop shell pid %d", pid)
+}
+
+// holds returns why a nix-shell.* or nix-develop-* entry may belong to a live interactive
 // shell, or "".
 func (s retentionShells) holds(root string, e tempScanRoot) string {
 	sh, ok := s[root]
-	if !ok || !e.info.IsDir() || !strings.HasPrefix(e.name, "nix-shell.") {
+	if !ok || !e.info.IsDir() || !(strings.HasPrefix(e.name, "nix-shell.") || strings.HasPrefix(e.name, "nix-develop-")) {
 		return ""
 	}
 	if sh.unknown {

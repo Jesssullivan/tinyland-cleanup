@@ -315,6 +315,11 @@ dev_artifacts:
   inventory is incomplete and every temp root of every temp scan path is kept
   that cycle ("preserving temporary scan path because activity inventory is
   incomplete").
+  On Linux a process also holds a root that its `TMPDIR`, `TMP`, `TEMP`,
+  `TEMPDIR` or `NIX_ATTRS_*_FILE` names, and the `nix-develop-<pid>-<n>` root
+  that carries its pid. An idle interactive `nix develop` shell exports its
+  `TMPDIR` after it starts. The lane keeps every `nix-shell.*` and
+  `nix-develop-*` root that was made after the first such shell started.
 - `temp_uninspectable_ok_comms` lists the exceptions: command names (the
   `comm` field of `/proc/<pid>/stat`) of same-user processes the kernel does
   not let the user inspect and that never work inside a temp root. The default
@@ -360,7 +365,8 @@ dev_artifacts:
   age, or when a Git checkout inside has uncommitted or untracked changes, a
   stash, linked work trees or commits missing from every remote-tracking ref,
   the questions `home_lanes` asks of a stale work entry. A bare repository, a
-  `.hg` or `.jj`, a git probe that fails or runs past its timeout, an
+  `.hg` or `.jj`, an agent-session directory (TIN-5268), a git probe that
+  fails or runs past its timeout, an
   unreadable entry, or a walk over 100,000 entries or 5 seconds also keeps
   it. The plan gives the reason as `Nix temporary root kept: ...`. Immediately
   before each removal the lane checks the root again: identity, protect
@@ -432,6 +438,71 @@ The `dev_artifacts` deleting lanes (node_modules, `.venv`, Rust `target`,
 Zig) never enter a directory covered by `protect_paths`; they skipped every
 artifact there anyway. Report and plan lanes still list protected artifacts.
 
+### Pod processes and the process inventory
+
+A Kubernetes pod may run under the daemon's own numeric user. The kernel then
+refuses the daemon that process's `cwd`, `fd`, `environ` and `maps`, because
+its group or capabilities differ. On sting from December 26, 2026 18:45 EST one
+pause process, uid 1000 and gid 0, kept every temp root and refused the lanes
+that read the whole inventory for a day and a half.
+
+On Linux such a process blocks only what it could be using, and the kernel says
+what that is. `/proc/<pid>/mountinfo` is readable by everyone and names, for
+each mount in the process's namespace, the device and the directory of that
+device it shows. A path under a root, or above one, that a pod mounts is kept.
+Everything else is not reachable for the pod. This holds only when all of these
+are read:
+
+- its cgroup v2 path starts at `/kubepods.slice/` or `/kubepods/`;
+- none of its mount ids is in the mount table of the daemon or of pid 1;
+- it has a pid namespace of its own and not the host's `/proc`;
+- its table has a mount at `/`, and every mount is a virtual, disk or overlay
+  file system. Overlay layers, and the host mount each one is on, are compared
+  as well. A network, fuse or loop
+  mount, or an overlay with a relative or missing layer, proves nothing;
+- its start time and cgroup are the same before and after.
+
+Without the whole proof the process keeps everything, as any other unreadable
+process of this user does. The rule covers every lane that reads `/proc`:
+`bazel_bases`, the repository contents dedupe, `retention`, `home_lanes`,
+`shm_scratch`, pin expiry and the `dev_artifacts` temp lane. The temp lane keeps
+every root when a pod mounts any part of one. The `bazel_bases` cycle records
+the count as `inventory_pods`, and the retention plan as
+`activity.pod_processes`. One thing is not visible: a file that a host process
+opened and handed to the pod as a descriptor.
+
+A process that is starting or exiting refuses a read for an instant. An
+unreadable process is therefore read again, five times in all over three
+seconds. One that is gone, or that can be read by then, no longer counts.
+
+### Containers and the process inventory
+
+The kernel prints a process's `cwd`, `root`, open files and mappings as paths of
+its own mount namespace. A container with `/srv/tmp/job` mounted at `/data` shows
+`/data`, and one rooted in that folder shows `/`. On sting on December 28, 2026
+three nginx processes and one java process ran that way from folders of the temp
+root, and the inventory held nothing for them.
+
+On Linux every inventory therefore reads `/proc/<pid>/mountinfo` of each process
+in another mount namespace, once per namespace and for every user:
+
+- a folder inside a root that such a namespace, or this host, mounts anywhere is
+  held, and so is one that backs an overlay layer there;
+- a namespace that mounts the whole root, or more, holds nothing by that alone.
+  Each path of its processes that can be read is translated to the folder it is
+  on this host.
+
+A process of this user whose table cannot be read makes the inventory
+incomplete.
+
+### Processes that start during a pass
+
+An inventory may be 30 seconds old when `retention` removes a tree. On Linux the
+two `retention` passes read the processes that started since, right before each
+removal. A tree one of them holds stays. One that cannot be read keeps the tree,
+and the next tree gets a new inventory. A process that the inventory already
+read, and that first uses an old folder in those 30 seconds, is not seen.
+
 ### SSH sessions and the process inventory
 
 OpenSSH's session process turns itself non-dumpable. The kernel then refuses
@@ -485,9 +556,12 @@ A base is rebuildable, so the cost is a rebuild. The old protection was
 accidental: the refusal came from the session process and read nothing about the
 base.
 
-`retention`, `shm_scratch`, the temp lane and the Nix root listing do not use
-this rule. A session process can hold a forwarded agent socket, and each of those
-lanes has to read whether its roots can contain one.
+A session process can hold a forwarded agent socket, so a lane has to read
+whether its roots can contain one. `retention` does: with a proven session open
+it reads every path bound in `/proc/net/unix`, and a socket under a root holds
+its tree. If that table cannot be read, every tree stays. An in-process SFTP
+server is a child of the session process, fails the proof and keeps every tree.
+`shm_scratch`, the temp lane and the Nix root listing do not use this rule.
 
 ## Source of Truth
 

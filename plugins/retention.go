@@ -18,6 +18,8 @@ package plugins
 //     changed (mtime or ctime) within max_age (default 24h) and no live
 //     process references it: no cwd, root, open file, memory mapping or
 //     command line there, and no TMPDIR, TMP, TEMP or TEMPDIR pointing inside.
+//     An empty directory gets every one of these checks too: it can be the
+//     TMPDIR of a live shell.
 //   - cargo_targets: a Cargo target or build directory (CACHEDIR.TAG or
 //     .rustc_info.json) under a configured root whose newest change is older
 //     than max_age (default 7d) is removed, never while a cargo or rustc
@@ -67,8 +69,10 @@ const (
 )
 
 // retentionEnvVars are the environment variables whose values hold a temp
-// root: nix-shell points TMPDIR at its nix-shell.* directory.
-var retentionEnvVars = []string{"TMPDIR", "TMP", "TEMP", "TEMPDIR"}
+// root: nix-shell points TMPDIR at its nix-shell.* directory, and nix develop
+// keeps the structured attributes of a derivation in its nix-develop-*
+// directory and names the two files in NIX_ATTRS_*_FILE.
+var retentionEnvVars = []string{"TMPDIR", "TMP", "TEMP", "TEMPDIR", "NIX_ATTRS_SH_FILE", "NIX_ATTRS_JSON_FILE"}
 
 // retentionActivityMaxAge is how old a process inventory may be when a
 // removal is decided; an older one is taken again.
@@ -93,6 +97,10 @@ type RetentionPlugin struct {
 	socketTable string
 	// device replaces retentionDevice (a root's device id) in tests.
 	device func(path string) (uint64, error)
+	// mountPoints replaces bbMountPoints in tests.
+	mountPoints func() ([]string, error)
+	// host is what decisions against one inventory share (see hostState).
+	host *retentionHost
 
 	mu      sync.Mutex
 	lastRun time.Time
@@ -217,6 +225,8 @@ func (p *RetentionPlugin) activityOptions(cfg *config.Config, roots []string) bb
 		EnvVars:     retentionEnvVars,
 		// tmpTreeHold compares them with the age of a nix-shell.* tree.
 		StartTimes: cfg.Retention.TmpAgents.Enabled,
+		// Someone is logged in over SSH most of the time.
+		SSHDSessionSockets: true,
 	}
 }
 
@@ -266,7 +276,18 @@ func (p *RetentionPlugin) evaluate(ctx context.Context, cfg *config.Config) *ret
 
 	if len(tmpRoots)+len(cargoRoots) > 0 {
 		activity := p.scan(ctx, p.activityOptions(cfg, append(append([]string{}, tmpRoots...), cargoRoots...)))
-		deny := newAgentSessionDeny(p.home, p.uid, p.tmpdir, cfg.AgentSession.ExtraPaths, nil)
+		if why := activity.complete(); why != "" {
+			// Without this line a pass that can remove nothing says nothing:
+			// sting's took a day and a half to notice (2026-12-28).
+			pass.warnings = append(pass.warnings, "every tree kept: "+why)
+		}
+		if len(activity.pods) > 0 {
+			pass.metadata["activity.pod_processes"] = strconv.Itoa(len(activity.pods))
+		}
+		if len(activity.skipped) > 0 {
+			pass.metadata["activity.ssh_sessions"] = strconv.Itoa(len(activity.skipped))
+		}
+		deny := p.hostState(cfg, activity).deny
 		git := newDevArtifactGitTracker()
 		if len(tmpRoots) > 0 {
 			p.evaluateTmpAgents(ctx, cfg, tmpRoots, activity, deny, git, pass)
@@ -492,7 +513,7 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 	}
 
 	if c.rule == retentionRuleTmpAgents {
-		if why := p.tmpTreeHold(c, activity); why != "" {
+		if why := p.tmpTreeHold(cfg, c, activity); why != "" {
 			target.Active = true
 			target.Reason = why
 			return target
@@ -518,19 +539,43 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 	return target
 }
 
+// retentionHost is host state that every decision against one process inventory
+// shares: the agent-session deny set and the Nix GC roots. Both list
+// directories with thousands of entries, so a pass over thousands of trees
+// must not read them once per tree. An inventory is at most
+// retentionActivityMaxAge old at a removal, and so is this.
+type retentionHost struct {
+	activity   *bbActivity
+	deny       *agentSessionDeny
+	gcroots    []string
+	gcrootsErr error
+}
+
+func (p *RetentionPlugin) hostState(cfg *config.Config, activity *bbActivity) *retentionHost {
+	if p.host == nil || p.host.activity != activity {
+		h := &retentionHost{activity: activity, deny: newAgentSessionDeny(p.home, p.uid, p.tmpdir, cfg.AgentSession.ExtraPaths, nil)}
+		h.gcroots, h.gcrootsErr = readAutoGCRoots(p.gcrootsAutoDir())
+		p.host = h
+	}
+	return p.host
+}
+
 // tmpTreeHold returns why a tree may be in use although no process refers to
 // it: a Nix GC root link inside, or an idle interactive nix develop shell,
 // whose TMPDIR the process table does not show (see retentionShells).
-func (p *RetentionPlugin) tmpTreeHold(c retentionCandidate, activity *bbActivity) string {
+func (p *RetentionPlugin) tmpTreeHold(cfg *config.Config, c retentionCandidate, activity *bbActivity) string {
 	e := tempScanRoot{name: filepath.Base(c.path), path: c.path, info: c.info}
 	if why := pressureShells(activity, c.root).holds(c.root, e); why != "" {
 		return why
 	}
-	roots, err := readAutoGCRoots(p.gcrootsAutoDir())
-	if err != nil {
-		return "Nix GC roots unreadable: " + err.Error()
+	if why := developOwner(activity, e); why != "" {
+		return why
 	}
-	return gcRootInside(roots, c.path)
+	host := p.hostState(cfg, activity)
+	if host.gcrootsErr != nil {
+		return "Nix GC roots unreadable: " + host.gcrootsErr.Error()
+	}
+	return gcRootInside(host.gcroots, c.path)
 }
 
 // gcRootInside names a Nix GC root link at or below path. Nix records the
@@ -619,6 +664,10 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 			}
 			stats.fixtureRepos++
 		}
+		if why := retentionOtherRepo(path, walked, d, fixtureParents, allowRemote); why != "" {
+			stats.gitCustody = why
+			return errors.New("kept for Git custody: " + why)
+		}
 		if walked != path && d.IsDir() && isAgentSessionDir(walked) {
 			return errors.New("contains agent-session directory " + d.Name() + " (TIN-5268)")
 		}
@@ -696,18 +745,8 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return "repository at the tree root"
 	}
-	under := false
 	elems := strings.Split(rel, string(os.PathSeparator))
-	for i, e := range elems[:len(elems)-1] {
-		if !retentionNameMatches(e, parents) {
-			continue
-		}
-		if !allowRemote || (i+2 < len(elems) && pytestRunDir.MatchString(elems[i+1])) {
-			under = true
-			break
-		}
-	}
-	if !under {
+	if !underFixtureParent(elems, parents, allowRemote) {
 		return "not under a fixture parent " + strings.Join(parents, ", ")
 	}
 	raw, absent, why := readFixtureConfig(gitPath)
@@ -748,6 +787,38 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 		return "has linked work trees"
 	}
 	return ""
+}
+
+// underFixtureParent reports whether a repository, given as path elements below
+// the tree, sits below a fixture parent, and with allowRemote inside a numbered
+// pytest run there.
+func underFixtureParent(elems []string, parents []string, allowRemote bool) bool {
+	for i, e := range elems[:len(elems)-1] {
+		if retentionNameMatches(e, parents) && (!allowRemote || (i+2 < len(elems) && pytestRunDir.MatchString(elems[i+1]))) {
+			return true
+		}
+	}
+	return false
+}
+
+// retentionOtherRepo returns why a repository with no .git keeps the tree, or
+// "": a bare one (homeLanesBareRepo), a .hg or a .jj. Its commits may be nowhere
+// else. A bare one under a fixture parent is a test's remote, and one inside a
+// .git was judged with it.
+func retentionOtherRepo(tree, walked string, d fs.DirEntry, parents []string, allowRemote bool) string {
+	switch {
+	case !d.IsDir():
+		return ""
+	case d.Name() == ".hg" || d.Name() == ".jj":
+		return "a " + d.Name() + " repository"
+	case !homeLanesBareRepo(walked):
+		return ""
+	}
+	rel, err := filepath.Rel(tree, walked)
+	if err == nil && (homeLanesInGitDir(rel) || underFixtureParent(strings.Split(rel, string(os.PathSeparator)), parents, allowRemote)) {
+		return ""
+	}
+	return "a bare repository"
 }
 
 // Test seams for reading one .git/config.
@@ -1014,7 +1085,7 @@ func (p *RetentionPlugin) PlanCleanup(ctx context.Context, level CleanupLevel, c
 	}
 	plan.Summary = fmt.Sprintf("%d tree(s) inspected; tmp_agents delete=%t, cargo_targets delete=%t", len(pass.candidates), rc.TmpAgents.Delete, rc.CargoTargets.Delete)
 	plan.Steps = []string{
-		"Take one process inventory: cwd, root, open files, mappings, command lines and TMPDIR/TMP/TEMP/TEMPDIR",
+		"Take one process inventory: cwd, root, open files, mappings, command lines and TMPDIR/TMP/TEMP/TEMPDIR/NIX_ATTRS_*_FILE",
 		"tmp_agents: inspect top-level directories matching name_globs, oldest first",
 		"cargo_targets: find Cargo target dirs (CACHEDIR.TAG or .rustc_info.json) under the roots; skip all while cargo or rustc runs",
 		"Keep anything of another user, across a mount, with .git, agent-session data, protect_paths, Git custody, a recent change or a live reference",
@@ -1100,6 +1171,13 @@ func (p *RetentionPlugin) Cleanup(ctx context.Context, level CleanupLevel, cfg *
 			logger.Info("retention keeps tree at removal time", "rule", c.rule, "path", t.Path, "reason", why)
 			continue
 		}
+		if why := fresh.arrived(ctx, t.Path); why != "" {
+			logger.Info("retention keeps tree at removal time", "rule", c.rule, "path", t.Path, "reason", why)
+			if fresh.complete() != "" {
+				fresh = nil // take a whole inventory for the next one
+			}
+			continue
+		}
 		if err := p.remove(t.Path); err != nil {
 			logger.Warn("retention could not remove tree", "rule", c.rule, "path", t.Path, "error", err)
 			continue
@@ -1149,7 +1227,7 @@ func (p *RetentionPlugin) recheck(ctx context.Context, cfg *config.Config, c ret
 	default:
 		return "rule has no deletion"
 	}
-	deny := newAgentSessionDeny(p.home, p.uid, p.tmpdir, cfg.AgentSession.ExtraPaths, nil)
+	deny := p.hostState(cfg, activity).deny
 	again := c
 	again.info = current
 	t := p.decide(ctx, cfg, again, deleteFlag, limit, activity, deny, newDevArtifactGitTracker(), busy)

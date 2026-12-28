@@ -137,11 +137,21 @@ type bbActivityOptions struct {
 	// so a lane sets this only after reading whether its roots could contain
 	// one. Linux only: Darwin reads no /proc.
 	SkipSSHDSessions bool
+	// SSHDSessionSockets lets the same proven session process pass, for a lane
+	// whose roots could hold its forwarded agent socket: the kernel's socket
+	// table is read too, and a path bound under the roots holds its tree. An
+	// unreadable table leaves the inventory incomplete.
+	SSHDSessionSockets bool
 	// RequireLsofSameUser (Darwin) makes the inventory incomplete when a
 	// live, non-zombie process of this user whose comm is not in OKComms is
 	// missing from the lsof listing: lsof could not read its files. Pin
 	// expiry sets it; bazel_bases does not.
 	RequireLsofSameUser bool
+	// LsofOptional (Linux) keeps the inventory complete when the lsof listing
+	// fails: /proc has given the cwd, root, fds and mappings of every process
+	// of this user by then, and the unix socket table gives the one thing
+	// lsof adds, the paths sockets are bound to.
+	LsofOptional bool
 	// StartTimes records each process's start time (Linux reads
 	// /proc/<pid>/stat for it; Darwin has it from the process list anyway).
 	StartTimes bool
@@ -165,11 +175,38 @@ type bbActivity struct {
 	procs      []bbProc
 	incomplete []string
 	// skipped are the pids of unreadable processes SkipSSHDSessions let pass.
-	skipped   []int
+	skipped []int
+	// pods are the unreadable pod processes whose mounts show what they could
+	// use (procPodReach), and reach the trees they could.
+	pods      []int
+	reach     []bbReach
 	lsofError string
 	// lsofPids are the processes the lsof listing named (its p records).
 	lsofPids map[int]bool
+	// refresh reads the processes that started since (Linux; nil elsewhere). It
+	// returns why the inventory is no longer complete, or "".
+	refresh func(ctx context.Context) string
 }
+
+// arrived returns why path is in use after a look at the processes that started
+// since the inventory, or "". It is the last question before a removal: an
+// inventory may be retentionActivityMaxAge old.
+func (a *bbActivity) arrived(ctx context.Context, path string) string {
+	if a == nil || a.refresh == nil {
+		return ""
+	}
+	if why := a.refresh(ctx); why != "" {
+		return why
+	}
+	if live := a.blockers(path); len(live) > 0 {
+		return "live reference: " + live[0]
+	}
+	return ""
+}
+
+// bbReach is a tree that a process which cannot be read could be using. It
+// blocks everything in it and everything that contains it.
+type bbReach struct{ path, why string }
 
 type bbProc struct {
 	pid     int
@@ -208,6 +245,11 @@ func (a *bbActivity) index(path, why string, within []string) {
 	}
 }
 
+// indexer is index bound to the trees of one scan.
+func (a *bbActivity) indexer(within []string) func(path, why string) {
+	return func(path, why string) { a.index(path, why, within) }
+}
+
 // blockers lists processes that hold target or anything under it, or name it
 // on their command line.
 func (a *bbActivity) blockers(target string) []string {
@@ -216,6 +258,12 @@ func (a *bbActivity) blockers(target string) []string {
 	for _, t := range uniquePaths(filepath.Clean(target), real) {
 		if why, ok := a.held[t]; ok {
 			found = append(found, why)
+		}
+		for _, r := range a.reach {
+			if bbUnder(t, r.path) || bbUnder(r.path, t) {
+				found = append(found, r.why)
+				break
+			}
 		}
 	}
 	for _, p := range a.procs {
@@ -239,8 +287,9 @@ func (a *bbActivity) blockers(target string) []string {
 }
 
 // bbIndexEnviron indexes the absolute path values of opts.EnvVars found in
-// env (NAME=value entries).
-func bbIndexEnviron(a *bbActivity, pid int, env []string, opts bbActivityOptions) {
+// env (NAME=value entries). A value is text, not a path the kernel resolved, so
+// one that reaches a root through a link is indexed at its physical path too.
+func bbIndexEnviron(index func(path, why string), pid int, env []string, opts bbActivityOptions) {
 	for _, kv := range env {
 		name, value, ok := strings.Cut(kv, "=")
 		if !ok || !strings.HasPrefix(value, "/") {
@@ -248,7 +297,9 @@ func bbIndexEnviron(a *bbActivity, pid int, env []string, opts bbActivityOptions
 		}
 		for _, want := range opts.EnvVars {
 			if name == want {
-				a.index(value, fmt.Sprintf("pid %d has %s=%s", pid, name, value), opts.Within)
+				for _, p := range uniquePaths(filepath.Clean(value), resolvedOrSelf(value)) {
+					index(p, fmt.Sprintf("pid %d has %s=%s", pid, name, value))
+				}
 				break
 			}
 		}
@@ -452,8 +503,11 @@ type bbCycle struct {
 	Errors        []string         `json:"errors,omitempty"`
 	Refusal       string           `json:"refusal,omitempty"`
 	Partial       bool             `json:"discovery_partial,omitempty"`
-	Seconds       float64          `json:"seconds"`
-	Rows          []*bbRow         `json:"rows"`
+	// InventoryPods counts the unreadable pod processes of the first inventory
+	// whose mounts show what they could use.
+	InventoryPods int      `json:"inventory_pods,omitempty"`
+	Seconds       float64  `json:"seconds"`
+	Rows          []*bbRow `json:"rows"`
 	asides        []bbAside
 
 	// InventorySkipped counts the distinct unreadable processes that any
@@ -897,6 +951,7 @@ func (p *BazelBasesPlugin) Cleanup(ctx context.Context, level CleanupLevel, cfg 
 		"kept_live", cycle.KeptLive,
 		"inventory_skipped", cycle.InventorySkipped,
 		"inventory_skipped_pids", cycle.InventorySkippedPIDs,
+		"inventory_pods", cycle.InventoryPods,
 		"refusal", cycle.Refusal,
 	)
 	return result
@@ -925,12 +980,14 @@ func (p *BazelBasesPlugin) run(ctx context.Context, pol *bbPolicy, apply bool, l
 		// An output base holds no agent socket: the session process keeps
 		// that in its own /tmp/ssh-* directory, which is no base.
 		SkipSSHDSessions: true,
+		LsofOptional:     true,
 	}
 	for _, r := range pol.roots {
 		opts.Within = append(opts.Within, uniquePaths(r, resolvedOrSelf(r))...)
 	}
 	activity := p.env.activity(ctx, opts)
 	cycle.noteSkipped(activity.skipped)
+	cycle.InventoryPods = len(activity.pods)
 	mounts, mountErr := p.env.mountPoints()
 	git := pol.cfg.Git
 	if git == "" {

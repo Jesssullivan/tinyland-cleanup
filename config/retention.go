@@ -53,7 +53,9 @@ type RetentionTmpAgentsConfig struct {
 	// "~" and "{user}" are expanded; a missing root is skipped.
 	Roots []string `yaml:"roots"`
 	// NameGlobs are filepath.Match globs for the top-level names the rule
-	// owns (default nix-shell.*).
+	// owns (default nix-shell.*). nix-develop-*, the second folder each
+	// `nix develop` leaves behind, is opt-in: a listed name gets every check
+	// a nix-shell.* tree gets, and its shell's pid as well.
 	NameGlobs []string `yaml:"name_globs"`
 	// MaxAge is how long the newest change in a tree must be past (default
 	// 24h, at least 1h).
@@ -93,7 +95,7 @@ const RetentionKeepMarker = ".tinyland-keep"
 // while the volume holding a root is full (A-084 for sting, A-095 for
 // petting-zoo-mini). It reads statfs on each root every daemon cycle. When
 // the root's volume is at or over used_percent, or under the free-space
-// floor, it removes entries whose newest change is older than max_age until
+// floor, or the disk under it is at or over disk_used_percent, it removes entries whose newest change is older than max_age until
 // the volume is under stop_percent and over the floor, re-reading statfs
 // after each removal. Every tmp_agents guard applies, plus: a Nix GC root
 // link inside keeps the tree, a keep marker inside keeps it, and a nix-shell.*
@@ -107,6 +109,15 @@ type RetentionTmpAgentsPressureConfig struct {
 	// StopPercent ends the pass once the volume is under it (default 0, which
 	// means used_percent). It must not be above used_percent.
 	StopPercent float64 `yaml:"stop_percent"`
+	// DiskUsedPercent also starts the pass when the file system that holds the
+	// root is at or above this used share (default 0, off). A root with a
+	// project quota reports the quota as its size, so used_percent alone never
+	// sees a full disk. It is read at the mount point above the root.
+	DiskUsedPercent float64 `yaml:"disk_used_percent"`
+	// DiskStopPercent ends a pass that the disk started once the disk is under
+	// it (default 0, which means disk_used_percent). It must not be above
+	// disk_used_percent.
+	DiskStopPercent float64 `yaml:"disk_stop_percent"`
 	// Interval is the least time between two passes on one root (default
 	// 15m, at least 1m). A free-space floor breach runs a pass at once.
 	Interval string `yaml:"interval"`
@@ -123,7 +134,8 @@ type RetentionTmpAgentsPressureConfig struct {
 	// ExcludeGlobs are top-level names that are never candidates.
 	ExcludeGlobs []string `yaml:"exclude_globs"`
 	// KeepIfContains keeps an entry that holds a file whose name matches a
-	// glob, anywhere inside the walk bound. .tinyland-keep always keeps.
+	// glob, anywhere inside the walk bound, and a top-level file with such a
+	// name. .tinyland-keep always keeps.
 	KeepIfContains []string `yaml:"keep_if_contains"`
 	// SocketListenerHolds counts a listening unix socket bound inside an
 	// entry as a holder (Linux: /proc/net/unix; Darwin: what lsof lists).
@@ -301,6 +313,12 @@ func (p RetentionTmpAgentsPressureConfig) validate(roots []string) error {
 	}
 	if p.StopPercent < 0 || p.StopPercent > p.UsedPercent {
 		return fmt.Errorf("%s.stop_percent %v must be from 0 to used_percent %v", key, p.StopPercent, p.UsedPercent)
+	}
+	if p.DiskUsedPercent < 0 || p.DiskUsedPercent > 100 {
+		return fmt.Errorf("%s.disk_used_percent %v must be from 0 (off) to 100", key, p.DiskUsedPercent)
+	}
+	if p.DiskStopPercent < 0 || p.DiskStopPercent > p.DiskUsedPercent {
+		return fmt.Errorf("%s.disk_stop_percent %v must be from 0 to disk_used_percent %v", key, p.DiskStopPercent, p.DiskUsedPercent)
 	}
 	interval, err := ParseDuration(p.Interval)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/Jesssullivan/tinyland-cleanup/config"
 )
@@ -385,6 +386,8 @@ func TestNixPluginParseDeletedPaths(t *testing.T) {
 }
 
 func TestMain(m *testing.M) {
-	// Create a null logger for tests
+	// Tests that scan the real /proc meet processes they cannot read, and wait
+	// for each one again.
+	procRoundDelay = time.Millisecond
 	os.Exit(m.Run())
 }

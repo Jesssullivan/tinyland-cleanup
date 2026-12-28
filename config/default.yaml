@@ -473,7 +473,7 @@ retention:
   tmp_agents:
     enabled: true
     roots: [/srv/fast-local/tmp-agents]   # Darwin default: none
-    name_globs: ["nix-shell.*"]
+    name_globs: ["nix-shell.*"]   # add "nix-develop-*" for the empty folders nix develop leaves
     max_age: 24h        # newest mtime or ctime inside must be older (floor 1h)
     delete: false
     max_dirs_per_cycle: 4096
@@ -496,6 +496,8 @@ retention:
       enabled: false
       used_percent: 90
       stop_percent: 0     # 0 means used_percent
+      disk_used_percent: 0  # 0 is off; the disk under the root, not its project quota
+      disk_stop_percent: 0  # 0 means disk_used_percent
       interval: 15m       # least time between passes on a root (floor 1m); a floor breach runs at once
       max_age: 6h         # floor 1h
       all_names: false    # every top-level entry, not only name_globs
