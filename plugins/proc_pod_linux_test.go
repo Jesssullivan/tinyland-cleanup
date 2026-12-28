@@ -212,6 +212,16 @@ func TestRefusedFdLinkIsAnUnreadableProcess(t *testing.T) {
 	}
 }
 
+// A process can hide its cwd alone, by changing its credentials after the open.
+func TestRefusedCwdIsAnUnreadableProcess(t *testing.T) {
+	proc := t.TempDir()
+	d := retFakeProc(t, proc, "62", "")
+	denyProcReads(t, []string{d}, nil)
+	if why := bbScanProc(context.Background(), proc, -1, os.Geteuid(), bbActivityOptions{}).complete(); !strings.Contains(why, "pid 62 (bash) fd unreadable") {
+		t.Fatalf("complete() = %q", why)
+	}
+}
+
 func TestPodProofNeedsRootsToCompare(t *testing.T) {
 	f := newPodFixture(t)
 	a := bbScanProc(context.Background(), f.proc, -1, os.Geteuid(), bbActivityOptions{})

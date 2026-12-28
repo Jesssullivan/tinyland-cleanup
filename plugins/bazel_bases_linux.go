@@ -187,7 +187,7 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 		t, err := tempProcReadlink(filepath.Join(d, link))
 		if errors.Is(err, fs.ErrPermission) {
 			refused = err
-		} else if err == nil && (t != "/" || mounts != nil) {
+		} else if err == nil && t != "/" {
 			index(t, fmt.Sprintf("pid %d %s is %s", pid, link, t))
 		}
 	}
