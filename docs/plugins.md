@@ -195,7 +195,7 @@ throttled by `retention.interval` (default 1h); `--dry-run` always plans.
 |---|---|---|
 | `tmp_agents` | Top-level directories of `roots` matching `name_globs` (default `nix-shell.*`) whose newest mtime or ctime inside is older than `max_age` (24h) | report only (`delete: false`) |
 | `cargo_targets` | Cargo target or build-dir trees (`CACHEDIR.TAG` or `.rustc_info.json`) under `roots` (default `/srv/cache/{user}/cargo/build`, `max_depth` 3) whose newest change is older than `max_age` (7d); the whole rule waits while any `cargo` or `rustc` process runs | report only (`delete: false`) |
-| `tmp_agents.pressure` | Off by default. While the volume holding a `tmp_agents` root is at or over `used_percent`, or under the free-space floor, unheld top-level entries whose newest change is older than its own `max_age` (6h, floor 1h), oldest first, until the volume is under `stop_percent` and over the floor. See [Pressure pass](#pressure-pass) | report only (`delete: false`) |
+| `tmp_agents.pressure` | Off by default. While the volume holding a `tmp_agents` root is at or over `used_percent`, or under the free-space floor, or the disk under it is at or over `disk_used_percent`, unheld top-level entries whose newest change is older than its own `max_age` (6h, floor 1h), oldest first, until the volume is under `stop_percent` and over the floor. See [Pressure pass](#pressure-pass) | report only (`delete: false`) |
 | `free_space_floor` | Nothing by itself. A volume under `floor_gib` (10) is logged once when the breach starts and once when it ends, and its state goes to the cycle report (`free_space_floors`) and the state file (`floors`). Checks `paths` (`/`, and `/System/Volumes/Data` on Darwin), every `monitored_mounts` path and every retention root. With `tmp_agents.pressure` on, a breach on a root's volume runs the pressure pass at once | alert |
 | `darwin_leftovers` | Nothing: sizes of Fusion webdeploy builds under `fusion_webdeploy_root` that are not the target of its `Autodesk Fusion.app` symlink, and of each `report_paths` entry (the Claude desktop `vm_bundles`) | report only, no delete rule |
 
@@ -204,11 +204,14 @@ immediately before removal:
 
 - a live reference: a process has its cwd or root there, an open file or a
   memory mapping there, names it on its command line, or has `TMPDIR`,
-  `TMP`, `TEMP` or `TEMPDIR` pointing inside it (Linux reads
-  `/proc/<pid>/environ`, Darwin `kern.procargs2`);
+  `TMP`, `TEMP`, `TEMPDIR`, `NIX_ATTRS_SH_FILE` or `NIX_ATTRS_JSON_FILE`
+  pointing inside it (Linux reads `/proc/<pid>/environ`, Darwin
+  `kern.procargs2`);
 - the process inventory is incomplete (a same-user process whose fds or
-  environment cannot be read, other than `uninspectable_ok_comms` and the
-  units in `uninspectable_ok_units`);
+  environment cannot be read, other than `uninspectable_ok_comms`). The pass
+  logs one warning, `every tree kept`, with the process. A pod process keeps
+  only what its mounts reach (see
+  [Configuration](configuration.md#pod-processes-and-the-process-inventory));
 - it belongs to another user, crosses a mount, or contains `.git` or
   agent-session data (TIN-5268). One exception, `tmp_agents` only (operator
   ruling TIN-7495 2026-10-29): a test fixture repository may go with its
@@ -232,6 +235,12 @@ immediately before removal:
   `git init --separate-git-dir` into it;
 - `tmp_agents` only: it holds a Nix GC root link, or it may be the TMPDIR of
   an idle interactive `nix develop` shell;
+- a `nix-develop-*` directory, when `name_globs` lists that name: the shell
+  that made it still runs. `nix develop` names the directory
+  `nix-develop-<pid>-<n>` and then becomes the shell, so the pid and a start
+  time before the directory's last change identify it. The directory is mostly
+  empty, and an empty one gets every check here, because it can still be the
+  `TMPDIR` of a live shell;
 - it holds a `.tinyland-keep` file;
 - it is under `dev_artifacts.protect_paths`, holds files a Git repository
   tracks, or sits in a work tree with uncommitted changes, unpushed commits
@@ -259,8 +268,10 @@ all younger than the 24 hour `tmp_agents` age.
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `enabled` | false | Turns the pass on. |
-| `used_percent` | 90 | The pass removes only while statfs on the root reads at least this used share. |
+| `used_percent` | 90 | The pass starts when statfs on the root reads at least this used share. |
 | `stop_percent` | 0 (`used_percent`) | statfs is read again after each removal; the pass stops once the volume is under this and over the floor. |
+| `disk_used_percent` | 0 (off) | Also starts the pass when the disk itself is at or over this used share. It is read at the mount point above the root. A root with an XFS project quota reports the quota as its size, so `used_percent` does not see a full disk. |
+| `disk_stop_percent` | 0 (`disk_used_percent`) | A pass that the disk started goes on until the disk is under this. |
 | `interval` | 15m (floor 1m) | Least time between passes on one root. statfs is read every cycle, and a floor breach runs a pass at once. |
 | `max_age` | 6h (floor 1h) | An entry is eligible when nothing inside changed (mtime or ctime) within this. |
 | `all_names` | false | Every top-level entry is a candidate, not only `name_globs`. Refused on `/` and the home directory; a root under `dev_artifacts.protect_paths` is skipped. |
@@ -281,7 +292,8 @@ Every `tmp_agents` guard above applies, and these keep an entry too:
   and exports its `TMPDIR` only inside itself, so no inventory can read the
   value. The pass keeps every `nix-shell.*` entry made after the earliest
   such shell under the root started (one minute of slack), and every one when
-  a shell's start time is unknown.
+  a shell's start time is unknown. A `nix-develop-*` directory is judged the
+  same way, and by its own pid as above.
 
 The walk stops at the first entry newer than `max_age`, so a young tree costs
 a partial walk, and `max_dirs_per_cycle` counts walked entries only. Each

@@ -628,6 +628,7 @@ func bazelRepoContentsActivityOptions(cfg *config.Config, contentsDirs []string)
 		UseLsof:          true,
 		OKComms:          cfg.BazelBases.UninspectableOKComms,
 		SkipSSHDSessions: true,
+		LsofOptional:     true,
 	}
 	for _, d := range contentsDirs {
 		opts.Within = append(opts.Within, uniquePaths(d, resolvedOrSelf(d))...)

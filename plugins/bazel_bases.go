@@ -142,6 +142,11 @@ type bbActivityOptions struct {
 	// missing from the lsof listing: lsof could not read its files. Pin
 	// expiry sets it; bazel_bases does not.
 	RequireLsofSameUser bool
+	// LsofOptional (Linux) keeps the inventory complete when the lsof listing
+	// fails: /proc has given the cwd, root, fds and mappings of every process
+	// of this user by then, and the unix socket table gives the one thing
+	// lsof adds, the paths sockets are bound to.
+	LsofOptional bool
 	// StartTimes records each process's start time (Linux reads
 	// /proc/<pid>/stat for it; Darwin has it from the process list anyway).
 	StartTimes bool
@@ -165,11 +170,19 @@ type bbActivity struct {
 	procs      []bbProc
 	incomplete []string
 	// skipped are the pids of unreadable processes SkipSSHDSessions let pass.
-	skipped   []int
+	skipped []int
+	// pods are the unreadable pod processes whose mounts show what they could
+	// use (procPodReach), and reach the trees they could.
+	pods      []int
+	reach     []bbReach
 	lsofError string
 	// lsofPids are the processes the lsof listing named (its p records).
 	lsofPids map[int]bool
 }
+
+// bbReach is a tree that a process which cannot be read could be using. It
+// blocks everything in it and everything that contains it.
+type bbReach struct{ path, why string }
 
 type bbProc struct {
 	pid     int
@@ -216,6 +229,12 @@ func (a *bbActivity) blockers(target string) []string {
 	for _, t := range uniquePaths(filepath.Clean(target), real) {
 		if why, ok := a.held[t]; ok {
 			found = append(found, why)
+		}
+		for _, r := range a.reach {
+			if bbUnder(t, r.path) || bbUnder(r.path, t) {
+				found = append(found, r.why)
+				break
+			}
 		}
 	}
 	for _, p := range a.procs {
@@ -452,8 +471,11 @@ type bbCycle struct {
 	Errors        []string         `json:"errors,omitempty"`
 	Refusal       string           `json:"refusal,omitempty"`
 	Partial       bool             `json:"discovery_partial,omitempty"`
-	Seconds       float64          `json:"seconds"`
-	Rows          []*bbRow         `json:"rows"`
+	// InventoryPods counts the unreadable pod processes of the first inventory
+	// whose mounts show what they could use.
+	InventoryPods int      `json:"inventory_pods,omitempty"`
+	Seconds       float64  `json:"seconds"`
+	Rows          []*bbRow `json:"rows"`
 	asides        []bbAside
 
 	// InventorySkipped counts the distinct unreadable processes that any
@@ -897,6 +919,7 @@ func (p *BazelBasesPlugin) Cleanup(ctx context.Context, level CleanupLevel, cfg 
 		"kept_live", cycle.KeptLive,
 		"inventory_skipped", cycle.InventorySkipped,
 		"inventory_skipped_pids", cycle.InventorySkippedPIDs,
+		"inventory_pods", cycle.InventoryPods,
 		"refusal", cycle.Refusal,
 	)
 	return result
@@ -925,12 +948,14 @@ func (p *BazelBasesPlugin) run(ctx context.Context, pol *bbPolicy, apply bool, l
 		// An output base holds no agent socket: the session process keeps
 		// that in its own /tmp/ssh-* directory, which is no base.
 		SkipSSHDSessions: true,
+		LsofOptional:     true,
 	}
 	for _, r := range pol.roots {
 		opts.Within = append(opts.Within, uniquePaths(r, resolvedOrSelf(r))...)
 	}
 	activity := p.env.activity(ctx, opts)
 	cycle.noteSkipped(activity.skipped)
+	cycle.InventoryPods = len(activity.pods)
 	mounts, mountErr := p.env.mountPoints()
 	git := pol.cfg.Git
 	if git == "" {

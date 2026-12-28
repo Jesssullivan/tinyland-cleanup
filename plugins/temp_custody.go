@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -173,7 +175,7 @@ var (
 // temporaryRootActivityFromProc maps temp roots to the same-user process that
 // holds them through its cwd or an open file. A same-user process whose cwd or
 // open files cannot be read makes the inventory incomplete (the error), which
-// protects every temp root, with three exceptions that leave it complete: a
+// protects every temp root, with four exceptions that leave it complete: a
 // zombie (state Z), which holds no cwd or files; a process whose comm is in
 // okComms, a reviewed list of non-dumpable helpers that never work inside a
 // temp root (dev_artifacts.temp_uninspectable_ok_comms; the bazel_bases lane
@@ -181,34 +183,33 @@ var (
 // a systemd user unit in okUnits (dev_artifacts.temp_uninspectable_ok_units,
 // see procUserUnit), a reviewed list of services that make themselves
 // non-dumpable and hold nothing in a temp root. The daemon cannot see what
-// such a process holds: each exception is the operator's assertion, not an
-// observation. What such a process does expose is still recorded.
+// such a process holds: those exceptions are the operator's assertion, not an
+// observation. The fourth is a proof: a pod process whose mounts reach none of
+// the paths (procPodReach). What such a process does expose is still recorded.
+//
+// A process that could not be read is looked at again a few times before it
+// counts (procRounds).
+//
+// A root is also held by an environment that names it (retentionEnvVars) and
+// by a running process with the pid in its nix-develop-<pid>-<n> name. An empty
+// root shows no other sign that it is the TMPDIR of a live shell. A pid that
+// was used again keeps its root too.
 func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []string, home string, okComms, okUnits []string) (map[string]string, error) {
 	roots := map[string]string{}
-	entries, err := os.ReadDir(proc)
-	if err != nil {
-		return roots, err
-	}
 	ok := procCommSet(okComms)
 	okUnit := procCommSet(okUnits)
 	scanRoots := canonicalTempScanRoots(paths, home)
 	// Many descriptors name the same file; each distinct path is mapped once
 	// per inventory.
 	mapped := map[string]string{}
-	for _, entry := range entries {
-		if err := ctx.Err(); err != nil {
-			return roots, err
-		}
-		if _, err := strconv.Atoi(entry.Name()); err != nil {
-			continue
-		}
-		process := filepath.Join(proc, entry.Name())
+	develop := developRoots(scanRoots)
+	unread, err := procRounds(ctx, proc, func(pid int, process string) string {
 		status, err := os.ReadFile(filepath.Join(process, "status"))
 		if os.IsNotExist(err) {
-			continue
+			return ""
 		}
 		if err != nil {
-			return roots, fmt.Errorf("process ownership unavailable")
+			return "process ownership unavailable"
 		}
 		uid := -1
 		for _, line := range strings.Split(string(status), "\n") {
@@ -219,30 +220,36 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 			}
 		}
 		if err != nil || uid < 0 {
-			return roots, fmt.Errorf("process ownership unknown")
+			return "process ownership unknown"
 		}
 		if uid != os.Geteuid() {
-			continue
+			return ""
 		}
 		// uninspectable decides an owned process whose cwd or open files
-		// could not be read: nil leaves the inventory complete.
-		uninspectable := func(what string) error {
+		// could not be read: "" leaves the inventory complete.
+		uninspectable := func(what string) string {
 			comm, state := procCommState(process)
 			if state == "Z" || ok[comm] {
-				return nil
+				return ""
 			}
 			unit, known := procUserUnit(process, uid)
 			if known && okUnit[unit] {
-				return nil
+				return ""
+			}
+			if reach, err := procPodReach(proc, process, scanRoots); err == nil {
+				if len(reach) == 0 {
+					return ""
+				}
+				return fmt.Sprintf("owned pod process %s unavailable: pid %d (%s) has %s mounted", what, pid, comm, reach[0])
 			}
 			if known {
 				// Named so the operator can review the unit for
 				// temp_uninspectable_ok_units.
-				return fmt.Errorf("owned process %s unavailable: pid %s (%s) in unit %s", what, entry.Name(), comm, unit)
+				return fmt.Sprintf("owned process %s unavailable: pid %d (%s) in unit %s", what, pid, comm, unit)
 			}
-			return fmt.Errorf("owned process %s unavailable: pid %s (%s)", what, entry.Name(), comm)
+			return fmt.Sprintf("owned process %s unavailable: pid %d (%s)", what, pid, comm)
 		}
-		record := func(path string) {
+		record := func(path, how string) {
 			path = strings.TrimSuffix(path, " (deleted)")
 			root, seen := mapped[path]
 			if !seen {
@@ -250,29 +257,29 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 				mapped[path] = root
 			}
 			if root != "" {
-				roots[root] = "cwd/open file held by pid " + entry.Name()
+				roots[root] = how + " held by pid " + strconv.Itoa(pid)
 			}
+		}
+		for _, root := range develop[pid] {
+			roots[root] = "nix develop shell runs as pid " + strconv.Itoa(pid)
 		}
 		cwd, err := tempProcReadlink(filepath.Join(process, "cwd"))
 		if os.IsNotExist(err) {
-			continue
+			return ""
 		} // exited process or kernel thread
 		if err != nil {
-			if err := uninspectable("cwd"); err != nil {
-				return roots, err
+			if why := uninspectable("cwd"); why != "" {
+				return why
 			}
 		} else {
-			record(cwd)
+			record(cwd, "cwd/open file")
 		}
 		fds, err := tempProcReadDir(filepath.Join(process, "fd"))
 		if os.IsNotExist(err) {
-			continue
+			return ""
 		}
 		if err != nil {
-			if err := uninspectable("open files"); err != nil {
-				return roots, err
-			}
-			continue
+			return uninspectable("open files")
 		}
 		for _, fd := range fds {
 			path, err := tempProcReadlink(filepath.Join(process, "fd", fd.Name()))
@@ -280,17 +287,63 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 				continue
 			} // closed after the fd snapshot
 			if err != nil {
-				if err := uninspectable("file identity"); err != nil {
-					return roots, err
-				}
-				break
+				return uninspectable("file identity")
 			}
 			if filepath.IsAbs(path) {
-				record(path)
+				record(path, "cwd/open file")
+			}
+		}
+		environ, err := os.ReadFile(filepath.Join(process, "environ"))
+		if os.IsNotExist(err) {
+			return ""
+		}
+		if err != nil {
+			return uninspectable("environment")
+		}
+		for _, entry := range strings.Split(string(environ), "\x00") {
+			name, value, _ := strings.Cut(entry, "=")
+			if filepath.IsAbs(value) && slices.Contains(retentionEnvVars, name) {
+				record(value, name)
+			}
+		}
+		return ""
+	})
+	if err != nil {
+		return roots, err
+	}
+	if len(unread) > 0 {
+		return roots, errors.New(unread[0])
+	}
+	return roots, nil
+}
+
+// developRoots maps the pid in each nix-develop-<pid>-<n> name directly under
+// the scan roots to those directories.
+func developRoots(scanRoots []string) map[int][]string {
+	roots := map[int][]string{}
+	for _, scan := range scanRoots {
+		entries, err := os.ReadDir(scan)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if pid, ok := developPID(e.Name()); ok {
+				roots[pid] = append(roots[pid], filepath.Join(scan, e.Name()))
 			}
 		}
 	}
-	return roots, nil
+	return roots
+}
+
+// developPID returns the pid in a nix-develop-<pid>-<n> name.
+func developPID(name string) (int, bool) {
+	rest, ok := strings.CutPrefix(name, "nix-develop-")
+	if !ok {
+		return 0, false
+	}
+	digits, _, _ := strings.Cut(rest, "-")
+	pid, err := strconv.Atoi(digits)
+	return pid, err == nil
 }
 
 func tempRootsFromOpenFiles(output string, paths []string, home string) map[string]string {

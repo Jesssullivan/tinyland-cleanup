@@ -4,8 +4,38 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **One unreadable pod process no longer stops every deleting lane
+  (TIN-7495).** On sting a pause process of a pod with the daemon's uid refused
+  every read from December 26, 2026 18:45 EST, and `retention` removed nothing
+  after that while the disk went to 95 percent. A pod process now blocks only
+  the trees its mount table reaches, and only when the kernel's own records
+  prove it is in a pod. Any other unreadable process of the user still blocks.
+  See [Configuration](docs/configuration.md#pod-processes-and-the-process-inventory).
+- **A process that is starting or exiting no longer refuses a cycle.** An
+  unreadable process is read three times, 200 ms apart, before it counts.
+- **A failed `lsof` listing no longer refuses a Bazel cycle on Linux.** `/proc`
+  has given every process of the user by then. The unix socket table replaces
+  what `lsof` adds, and an unreadable table still refuses. Pin expiry and
+  Darwin still need the listing.
+- **An npm package's own `.claude` in a Bazel sandbox is not session data.** The
+  sandbox mirrors a package as links, so `package.json` was no regular file and
+  the package test failed. That kept 18 idle bases on sting. A folder there
+  counts as a package copy only when everything in it is a link to the same
+  file in the same base's execroot. One regular file keeps the base.
+- **The `dev_artifacts` temp lane reads the environment of live processes.** It
+  looked at the cwd and open files only, so an empty `nix-shell.*` or
+  `nix-develop-*` folder that was the `TMPDIR` of a live process could go after
+  24 hours. That folder now stays, and so does a `nix-develop-<pid>-<n>` folder
+  while that pid runs.
+- **A `retention` pass that can remove nothing says so** in one warning a pass.
+  It was a debug line per tree.
+
 ### Changed
 
+- **`retention` reads the Nix GC roots and the agent-session stores once per
+  process inventory, not once per tree.**
 - **A pytest fixture `.git` with no config file no longer keeps its stale
   `nix-shell.*` tree (TIN-5770, under the TIN-7495 ruling for remote-less
   fixtures).** The check called a missing config "unreadable" and kept the
@@ -24,6 +54,14 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
+- **`nix-develop-*` can join `retention.tmp_agents.name_globs` (TIN-7495).** It
+  is opt-in. Every check of a `nix-shell.*` tree applies, and the folder also
+  stays while the shell named by the pid in its name runs. `NIX_ATTRS_SH_FILE`
+  and `NIX_ATTRS_JSON_FILE` now hold a tree as `TMPDIR` does.
+- **`retention.tmp_agents.pressure.disk_used_percent` and `disk_stop_percent`
+  start the pressure pass on the disk itself (TIN-7495).** Off by default. A
+  root with a project quota reported 79 percent on a disk that was 95 percent
+  full. Ages, guards and the interval are unchanged.
 - **One info line a pass says why Git custody kept trees (TIN-5770).** It
   gives a count per reason. Each tree's own reason stays at debug level.
 
