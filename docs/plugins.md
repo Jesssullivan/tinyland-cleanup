@@ -242,6 +242,9 @@ immediately before removal:
   time before the directory's last change identify it. The directory is mostly
   empty, and an empty one gets every check here, because it can still be the
   `TMPDIR` of a live shell;
+- it holds a bare Git repository, a `.hg` or a `.jj` (both `retention` rules on
+  this root). A bare repository under a fixture parent is a test's remote and
+  does not count;
 - it holds a `.tinyland-keep` file;
 - it is under `dev_artifacts.protect_paths`, holds files a Git repository
   tracks, or sits in a work tree with uncommitted changes, unpushed commits
@@ -278,7 +281,7 @@ all younger than the 24 hour `tmp_agents` age.
 | `all_names` | false | Every top-level entry is a candidate, not only `name_globs`. Refused on `/` and the home directory; a root under `dev_artifacts.protect_paths` is skipped. |
 | `include_files` | false | Top-level regular files are candidates too. Links, sockets, FIFOs and devices never are. |
 | `exclude_globs` | empty | Top-level names that are never candidates. |
-| `keep_if_contains` | empty | An entry holding a file with a matching name, anywhere inside the walk bound, is kept. `.tinyland-keep` always keeps. |
+| `keep_if_contains` | empty | An entry holding a file with a matching name, anywhere inside the walk bound, is kept. So is a top-level file with such a name. `.tinyland-keep` always keeps. |
 | `socket_listener_holds` | false | A listening unix socket bound inside an entry holds it (Linux reads `/proc/net/unix`; on Darwin the `lsof` listing already names bound socket paths). |
 | `delete` | false | Removes eligible entries. False reports only. |
 

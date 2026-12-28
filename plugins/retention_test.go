@@ -508,7 +508,7 @@ func TestRetentionConfigValidate(t *testing.T) {
 func TestBbIndexEnvironHoldsTmpdir(t *testing.T) {
 	a := newBBActivity()
 	opts := bbActivityOptions{EnvVars: retentionEnvVars, Within: []string{"/srv/fast-local/tmp-agents"}}
-	bbIndexEnviron(a, 12, []string{"HOME=/home/x", "TMPDIR=/srv/fast-local/tmp-agents/nix-shell.q1", "PATH=/bin"}, opts)
+	bbIndexEnviron(a.indexer(opts.Within), 12, []string{"HOME=/home/x", "TMPDIR=/srv/fast-local/tmp-agents/nix-shell.q1", "PATH=/bin"}, opts)
 	if got := a.blockers("/srv/fast-local/tmp-agents/nix-shell.q1"); len(got) == 0 || !strings.Contains(got[0], "TMPDIR") {
 		t.Fatalf("TMPDIR not indexed: %v", got)
 	}

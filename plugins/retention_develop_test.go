@@ -184,3 +184,104 @@ func TestRetentionPressureDiskValidation(t *testing.T) {
 		}
 	}
 }
+
+// A bare repository has no .git to judge, and its commits may be nowhere else.
+func TestRetentionKeepsABareRepository(t *testing.T) {
+	for name, tc := range map[string]struct {
+		at   string
+		skip string // a folder that is not made
+		keep bool
+	}{
+		"in a folder":             {at: "scratch/work.git", keep: true},
+		"the entry itself":        {at: ".", keep: true},
+		"a pytest fixture":        {at: "pytest-of-x/pytest-3/t0/origin.git"},
+		"a HEAD with no objects":  {at: "scratch/notes", skip: "objects"},
+		"a HEAD beside no refs":   {at: "scratch/notes", skip: "refs"},
+		"inside a fixture's .git": {at: "pytest-of-x/pytest-3/t0/r/.git/modules/m"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for _, pressure := range []bool{false, true} {
+				f := newPressureFixture(t)
+				f.used = 99 * pfGiB
+				f.cfg.Retention.TmpAgents.Pressure.Enabled = pressure
+				f.cfg.Retention.TmpAgents.Delete = !pressure
+				dir := filepath.Join(f.root, "nix-shell.bare")
+				repo := filepath.Join(dir, tc.at)
+				f.file(filepath.Join(repo, "HEAD"), 8)
+				for _, d := range []string{"objects", "refs"} {
+					if d == tc.skip {
+						continue
+					}
+					if err := os.MkdirAll(filepath.Join(repo, d), 0o755); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if git, _, found := strings.Cut(repo, "/modules/"); found {
+					f.file(filepath.Join(git, "config"), 8)
+				}
+				tg := retTarget(t, f.plan(), dir)
+				f.cleanup()
+				if _, err := os.Lstat(dir); (err == nil) != tc.keep {
+					t.Errorf("pressure %t: kept %t, reason %q", pressure, err == nil, tg.Reason)
+				}
+				if tc.keep && !strings.Contains(tg.Reason, "a bare repository") {
+					t.Errorf("pressure %t: reason %q", pressure, tg.Reason)
+				}
+			}
+		})
+	}
+}
+
+func TestRetentionKeepsAJujutsuOrMercurialRepository(t *testing.T) {
+	for _, name := range []string{".jj", ".hg"} {
+		f := newRetFixture(t)
+		f.cfg.Retention.TmpAgents.Delete = true
+		dir := filepath.Join(f.root, "nix-shell.other")
+		f.file(filepath.Join(dir, "w", name, "store"), 1)
+		f.cleanup()
+		if !pathExists(dir) {
+			t.Errorf("tree with a %s repository removed", name)
+		}
+	}
+}
+
+// The temp lane takes nix-shell.* folders too, at its own age.
+func TestTempLaneKeepsAgentSessionDataInANixRoot(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "nix-shell.Ab12")
+	old := time.Now().Add(-48 * time.Hour)
+	transcript := filepath.Join(root, "w", ".claude", "projects", "p", "s.jsonl")
+	if err := os.MkdirAll(filepath.Dir(transcript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(transcript, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for p := transcript; len(p) >= len(root); p = filepath.Dir(p) {
+		if err := os.Chtimes(p, old, old); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if why := (&DevArtifactsPlugin{}).nixTempRootContentKeepReason(context.Background(), root, 24*time.Hour); !strings.Contains(why, "agent-session directory") {
+		t.Fatalf("reason %q", why)
+	}
+}
+
+// keep_if_contains names files that may be the only copy. One that lies loose in
+// the root is no less so than one in a folder.
+func TestPressureKeepsALooseFileWithAKeepName(t *testing.T) {
+	f := newPressureFixture(t)
+	f.used = 99 * pfGiB
+	f.cfg.Retention.TmpAgents.Pressure.IncludeFiles = true
+	f.cfg.Retention.TmpAgents.Pressure.AllNames = true
+	f.cfg.Retention.TmpAgents.Pressure.KeepIfContains = []string{"*.mp4"}
+	loose, other, folder := filepath.Join(f.root, "render.mp4"), filepath.Join(f.root, "notes.txt"), filepath.Join(f.root, "work")
+	f.file(loose, 8)
+	f.file(other, 8)
+	f.file(filepath.Join(folder, "a", "render.mp4"), 8)
+	f.run()
+	for path, keep := range map[string]bool{loose: true, folder: true, other: false} {
+		if _, err := os.Lstat(path); (err == nil) != keep {
+			t.Errorf("%s kept %t, want %t", filepath.Base(path), err == nil, keep)
+		}
+	}
+}

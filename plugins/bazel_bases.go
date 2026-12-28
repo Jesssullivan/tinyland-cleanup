@@ -183,6 +183,25 @@ type bbActivity struct {
 	lsofError string
 	// lsofPids are the processes the lsof listing named (its p records).
 	lsofPids map[int]bool
+	// refresh reads the processes that started since (Linux; nil elsewhere). It
+	// returns why the inventory is no longer complete, or "".
+	refresh func(ctx context.Context) string
+}
+
+// arrived returns why path is in use after a look at the processes that started
+// since the inventory, or "". It is the last question before a removal: an
+// inventory may be retentionActivityMaxAge old.
+func (a *bbActivity) arrived(ctx context.Context, path string) string {
+	if a == nil || a.refresh == nil {
+		return ""
+	}
+	if why := a.refresh(ctx); why != "" {
+		return why
+	}
+	if live := a.blockers(path); len(live) > 0 {
+		return "live reference: " + live[0]
+	}
+	return ""
 }
 
 // bbReach is a tree that a process which cannot be read could be using. It
@@ -226,6 +245,11 @@ func (a *bbActivity) index(path, why string, within []string) {
 	}
 }
 
+// indexer is index bound to the trees of one scan.
+func (a *bbActivity) indexer(within []string) func(path, why string) {
+	return func(path, why string) { a.index(path, why, within) }
+}
+
 // blockers lists processes that hold target or anything under it, or name it
 // on their command line.
 func (a *bbActivity) blockers(target string) []string {
@@ -263,8 +287,9 @@ func (a *bbActivity) blockers(target string) []string {
 }
 
 // bbIndexEnviron indexes the absolute path values of opts.EnvVars found in
-// env (NAME=value entries).
-func bbIndexEnviron(a *bbActivity, pid int, env []string, opts bbActivityOptions) {
+// env (NAME=value entries). A value is text, not a path the kernel resolved, so
+// one that reaches a root through a link is indexed at its physical path too.
+func bbIndexEnviron(index func(path, why string), pid int, env []string, opts bbActivityOptions) {
 	for _, kv := range env {
 		name, value, ok := strings.Cut(kv, "=")
 		if !ok || !strings.HasPrefix(value, "/") {
@@ -272,7 +297,9 @@ func bbIndexEnviron(a *bbActivity, pid int, env []string, opts bbActivityOptions
 		}
 		for _, want := range opts.EnvVars {
 			if name == want {
-				a.index(value, fmt.Sprintf("pid %d has %s=%s", pid, name, value), opts.Within)
+				for _, p := range uniquePaths(filepath.Clean(value), resolvedOrSelf(value)) {
+					index(p, fmt.Sprintf("pid %d has %s=%s", pid, name, value))
+				}
 				break
 			}
 		}

@@ -45,6 +45,12 @@ var procDiskFS = map[string]bool{
 	"xfs": true, "ext2": true, "ext3": true, "ext4": true, "btrfs": true, "zfs": true, "vfat": true,
 }
 
+// procKnownBacking reports whether a mount's device number names all there is
+// behind it. A loop device (major 7) has a file behind it.
+func procKnownBacking(m procMount) bool {
+	return procVirtualFS[m.fstype] || (procDiskFS[m.fstype] && !strings.HasPrefix(m.dev, "7:"))
+}
+
 // procMount is one line of a mountinfo table.
 type procMount struct {
 	id, dev, root, point, fstype, options string
@@ -86,8 +92,9 @@ func (s procSubtree) shownBy(dev, root string) string {
 //     table is hidden by a chroot to a plain directory;
 //   - every mount is of a known kind. A virtual or disk file system is compared
 //     by device and directory with the trees. An overlay is also compared by
-//     its lower, upper and work directories. Any other kind (fuse, nfs, 9p, a
-//     loop device, an overlay with a relative or missing layer) proves nothing;
+//     its lower, upper and work directories, which must be on a virtual or disk
+//     file system themselves. Any other kind (fuse, nfs, 9p, a loop device, an
+//     overlay with a relative or missing layer) proves nothing;
 //   - it is the same process, in the same cgroup, at the end as at the start.
 //
 // What it cannot see: a descriptor that another process opened outside the pod
@@ -154,8 +161,7 @@ func procPodReach(procRoot, dir string, within []string) ([]string, error) {
 	for _, m := range mounts {
 		add(m.dev, m.root)
 		switch {
-		case procVirtualFS[m.fstype]:
-		case procDiskFS[m.fstype] && !strings.HasPrefix(m.dev, "7:"): // 7 is loop
+		case procKnownBacking(m):
 		case m.fstype == "overlay":
 			layers, err := procOverlayLayers(m.options)
 			if err != nil {
@@ -163,8 +169,8 @@ func procPodReach(procRoot, dir string, within []string) ([]string, error) {
 			}
 			for _, l := range layers {
 				hm, ok := procMountOf(self, l)
-				if !ok {
-					return nil, fmt.Errorf("its overlay layer %s is on no known mount", l)
+				if !ok || !procKnownBacking(hm) {
+					return nil, fmt.Errorf("its overlay layer %s is on no mount of a known kind", l)
 				}
 				add(hm.dev, filepath.Join(hm.root, strings.TrimPrefix(l, hm.point)))
 			}
@@ -303,11 +309,26 @@ func procSubtrees(mounts []procMount, within []string) ([]procSubtree, error) {
 		if dev := fmt.Sprintf("%d:%d", bbDevMajor(st.Dev), bbDevMinor(st.Dev)); !ok || m.dev != dev {
 			return nil, fmt.Errorf("root %s is on device %s, which the mount table does not confirm", p, dev)
 		}
-		out = append(out, procSubtree{dev: m.dev, root: filepath.Join(m.root, strings.TrimPrefix(p, m.point)), host: p})
-		for _, sub := range mounts {
-			if sub.point != p && bbUnder(sub.point, p) {
-				out = append(out, procSubtree{dev: sub.dev, root: sub.root, host: sub.point})
-			}
+		trees, err := procTreesAt(mounts, p)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, trees...)
+	}
+	return out, nil
+}
+
+// procTreesAt maps the resolved path p, and every mount below it, to device and
+// directory by the mount table alone.
+func procTreesAt(mounts []procMount, p string) ([]procSubtree, error) {
+	m, ok := procMountOf(mounts, p)
+	if !ok {
+		return nil, fmt.Errorf("%s is on no known mount", p)
+	}
+	out := []procSubtree{{dev: m.dev, root: filepath.Join(m.root, strings.TrimPrefix(p, m.point)), host: p}}
+	for _, sub := range mounts {
+		if sub.point != p && bbUnder(sub.point, p) {
+			out = append(out, procSubtree{dev: sub.dev, root: sub.root, host: sub.point})
 		}
 	}
 	return out, nil
@@ -315,9 +336,11 @@ func procSubtrees(mounts []procMount, within []string) ([]procSubtree, error) {
 
 // procOverlayLayers lists the layer directories in an overlay's options, with
 // links resolved. Options split on a comma outside double quotes (SELinux
-// contexts hold commas), and layer lists on a colon with no backslash.
+// contexts hold commas), and layer lists on a colon with no backslash. An error
+// means the list, which holds the absolute layers, is not all of them.
 func procOverlayLayers(options string) ([]string, error) {
 	var out []string
+	var bad error
 	lower := false
 	quoted, start := false, 0
 	var opts []string
@@ -352,15 +375,16 @@ func procOverlayLayers(options string) ([]string, error) {
 				continue // "::" introduces a data-only layer
 			}
 			if !filepath.IsAbs(layer) {
-				return nil, fmt.Errorf("layer %q is not an absolute path", layer)
+				bad = fmt.Errorf("layer %q is not an absolute path", layer)
+				continue
 			}
 			out = append(out, procResolveUpper(filepath.Clean(layer)))
 		}
 	}
 	if !lower {
-		return nil, errors.New("no lower layer listed")
+		bad = errors.New("no lower layer listed")
 	}
-	return out, nil
+	return out, bad
 }
 
 // procResolveUpper resolves the links in the longest part of path this user

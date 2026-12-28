@@ -38,6 +38,24 @@ All notable changes to this project will be documented in this file.
   `nix-develop-*` folder that was the `TMPDIR` of a live process could go after
   24 hours. That folder now stays, and so does a `nix-develop-<pid>-<n>` folder
   while that pid runs.
+- **A folder that a container uses through a mount is held.** The kernel prints
+  a container's `cwd` and open files as paths of its own mount namespace, so no
+  inventory named the folder behind them. Every lane that reads `/proc` now
+  holds a folder of a root that any mount namespace shows, and translates the
+  paths of a process that sees the whole root. See
+  [Configuration](docs/configuration.md#containers-and-the-process-inventory).
+- **A process that starts during a `retention` pass keeps its folder.** The
+  inventory may be 30 seconds old at a removal. The passes now read the
+  processes that started since, before each one.
+- **A `TMPDIR` that reaches a root through a symbolic link holds its folder.**
+- **The `dev_artifacts` temp lane keeps the folder of an idle interactive
+  `nix develop` shell**, as `retention` does, and a Nix temp root with an
+  agent-session directory inside.
+- **`pressure.keep_if_contains` also keeps a top-level file with such a name.**
+  It read only what is inside a folder, so with `include_files` on a loose
+  `render.mp4` in the root could go while a folder that held one stayed.
+- **`retention` keeps a tree with a bare Git repository, a `.hg` or a `.jj`.**
+  It looked for `.git` only, so commits that were nowhere else could go.
 - **A `retention` pass that can remove nothing says so** in one warning a pass.
   It was a debug line per tree.
 

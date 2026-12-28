@@ -134,7 +134,8 @@ type RetentionTmpAgentsPressureConfig struct {
 	// ExcludeGlobs are top-level names that are never candidates.
 	ExcludeGlobs []string `yaml:"exclude_globs"`
 	// KeepIfContains keeps an entry that holds a file whose name matches a
-	// glob, anywhere inside the walk bound. .tinyland-keep always keeps.
+	// glob, anywhere inside the walk bound, and a top-level file with such a
+	// name. .tinyland-keep always keeps.
 	KeepIfContains []string `yaml:"keep_if_contains"`
 	// SocketListenerHolds counts a listening unix socket bound inside an
 	// entry as a holder (Linux: /proc/net/unix; Darwin: what lsof lists).

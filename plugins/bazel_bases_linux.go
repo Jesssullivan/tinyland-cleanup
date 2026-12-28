@@ -88,7 +88,10 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 	okComms := procCommSet(opts.OKComms)
 	okUnits := procCommSet(opts.OKUnits)
 	at := map[int]int{} // pid to its place in a.procs
-	unread, err := procRounds(ctx, procRoot, func(pid int, d string) string {
+	ns := newProcNamespaces(procRoot, opts.Within, a.indexer(opts.Within))
+	read := map[int]bool{} // settled: read in full, gone or excepted
+	inspect := func(pid int, d string) (why string) {
+		defer func() { read[pid] = why == "" }()
 		if pid == self {
 			return ""
 		}
@@ -103,8 +106,39 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 			at[pid] = len(a.procs)
 			a.procs = append(a.procs, proc)
 		}
-		return bbReadProc(a, procRoot, d, pid, uid, okComms, okUnits, opts)
-	})
+		return bbReadProc(a, ns, procRoot, d, pid, uid, okComms, okUnits, opts)
+	}
+	sockets := func() string {
+		if !opts.SSHDSessionSockets || len(a.skipped) == 0 {
+			return ""
+		}
+		raw, err := os.ReadFile(filepath.Join(procRoot, "net", "unix"))
+		if err != nil {
+			return "unix socket table unreadable: " + err.Error()
+		}
+		bbIndexBoundSockets(a, string(raw), opts.Within)
+		return ""
+	}
+	a.refresh = func(ctx context.Context) string {
+		sessions := len(a.skipped)
+		unread, err := procRounds(ctx, procRoot, func(pid int, d string) string {
+			if read[pid] {
+				return ""
+			}
+			return inspect(pid, d)
+		})
+		if err != nil {
+			unread = append(unread, "process scan failed: "+err.Error())
+		}
+		if len(a.skipped) > sessions {
+			if why := sockets(); why != "" {
+				unread = append(unread, why)
+			}
+		}
+		a.incomplete = append(a.incomplete, unread...)
+		return a.complete()
+	}
+	unread, err := procRounds(ctx, procRoot, inspect)
 	switch {
 	case ctx.Err() != nil:
 		a.incomplete = append(a.incomplete, "process scan interrupted")
@@ -114,12 +148,8 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 		return a
 	}
 	a.incomplete = append(a.incomplete, unread...)
-	if opts.SSHDSessionSockets && len(a.skipped) > 0 {
-		if raw, err := os.ReadFile(filepath.Join(procRoot, "net", "unix")); err == nil {
-			bbIndexBoundSockets(a, string(raw), opts.Within)
-		} else {
-			a.incomplete = append(a.incomplete, "unix socket table unreadable: "+err.Error())
-		}
+	if why := sockets(); why != "" {
+		a.incomplete = append(a.incomplete, why)
 	}
 	if opts.UseLsof && opts.Lsof != "" {
 		bbLsofIndex(ctx, a, opts)
@@ -137,7 +167,19 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 
 // bbReadProc indexes what one process holds. It returns why the process could
 // not be read when that leaves the inventory incomplete, else "".
-func bbReadProc(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnits map[string]bool, opts bbActivityOptions) string {
+//
+// A path of a process in another mount namespace is indexed as the kernel prints
+// it and as the folder of this host it is (procNamespaces).
+func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid int, okComms, okUnits map[string]bool, opts bbActivityOptions) string {
+	mounts, nsErr := ns.table(pid, d)
+	index := func(path, why string) {
+		a.index(path, why, opts.Within)
+		if mounts != nil {
+			for _, p := range ns.translate(mounts, path) {
+				a.index(p, why+", which is "+p+" here", opts.Within)
+			}
+		}
+	}
 	// The kernel lists the fd directory of a process with this uid even when it
 	// refuses every link in it, so one refused link is an unreadable process.
 	var refused error
@@ -145,8 +187,8 @@ func bbReadProc(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnit
 		t, err := tempProcReadlink(filepath.Join(d, link))
 		if errors.Is(err, fs.ErrPermission) {
 			refused = err
-		} else if err == nil && t != "/" {
-			a.index(t, fmt.Sprintf("pid %d %s is %s", pid, link, t), opts.Within)
+		} else if err == nil && (t != "/" || mounts != nil) {
+			index(t, fmt.Sprintf("pid %d %s is %s", pid, link, t))
 		}
 	}
 	fds, ferr := tempProcReadDir(filepath.Join(d, "fd"))
@@ -157,7 +199,7 @@ func bbReadProc(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnit
 			break
 		}
 		if err == nil && strings.HasPrefix(t, "/") {
-			a.index(t, fmt.Sprintf("pid %d holds %s", pid, t), opts.Within)
+			index(t, fmt.Sprintf("pid %d holds %s", pid, t))
 		}
 	}
 	if ferr == nil {
@@ -186,9 +228,12 @@ func bbReadProc(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnit
 		}
 		return fmt.Sprintf("pid %d (%s) fd unreadable: %v", pid, comm, ferr)
 	}
+	if nsErr != nil && bbOwnedBy(d, uid) {
+		return fmt.Sprintf("pid %d mount table unreadable: %v", pid, nsErr)
+	}
 	why := ""
 	if len(opts.EnvVars) > 0 {
-		why = bbIndexProcEnviron(a, procRoot, d, pid, uid, okComms, okUnits, opts)
+		why = bbIndexProcEnviron(a, index, procRoot, d, pid, uid, okComms, okUnits, opts)
 	}
 	if f, err := os.Open(filepath.Join(d, "maps")); err == nil {
 		sc := bufio.NewScanner(f)
@@ -198,7 +243,7 @@ func bbReadProc(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnit
 			if len(fields) == 6 {
 				path := strings.TrimSpace(fields[5])
 				if strings.HasPrefix(path, "/") {
-					a.index(path, fmt.Sprintf("pid %d maps %s", pid, path), opts.Within)
+					index(path, fmt.Sprintf("pid %d maps %s", pid, path))
 				}
 			}
 		}
@@ -356,7 +401,7 @@ func bbReadMountinfo(path string) ([]string, error) {
 // makes the inventory incomplete (the returned reason) unless it is a zombie,
 // a listed comm, in a listed user unit or a pod process whose mounts show what
 // it could use.
-func bbIndexProcEnviron(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnits map[string]bool, opts bbActivityOptions) string {
+func bbIndexProcEnviron(a *bbActivity, index func(path, why string), procRoot, d string, pid, uid int, okComms, okUnits map[string]bool, opts bbActivityOptions) string {
 	raw, err := os.ReadFile(filepath.Join(d, "environ"))
 	if err != nil {
 		if os.IsNotExist(err) || !bbOwnedBy(d, uid) {
@@ -369,6 +414,6 @@ func bbIndexProcEnviron(a *bbActivity, procRoot, d string, pid, uid int, okComms
 		}
 		return fmt.Sprintf("pid %d (%s) environment unreadable: %v", pid, comm, err)
 	}
-	bbIndexEnviron(a, pid, strings.Split(string(raw), "\x00"), opts)
+	bbIndexEnviron(index, pid, strings.Split(string(raw), "\x00"), opts)
 	return ""
 }

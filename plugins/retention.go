@@ -664,6 +664,10 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 			}
 			stats.fixtureRepos++
 		}
+		if why := retentionOtherRepo(path, walked, d, fixtureParents, allowRemote); why != "" {
+			stats.gitCustody = why
+			return errors.New("kept for Git custody: " + why)
+		}
 		if walked != path && d.IsDir() && isAgentSessionDir(walked) {
 			return errors.New("contains agent-session directory " + d.Name() + " (TIN-5268)")
 		}
@@ -741,18 +745,8 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
 		return "repository at the tree root"
 	}
-	under := false
 	elems := strings.Split(rel, string(os.PathSeparator))
-	for i, e := range elems[:len(elems)-1] {
-		if !retentionNameMatches(e, parents) {
-			continue
-		}
-		if !allowRemote || (i+2 < len(elems) && pytestRunDir.MatchString(elems[i+1])) {
-			under = true
-			break
-		}
-	}
-	if !under {
+	if !underFixtureParent(elems, parents, allowRemote) {
 		return "not under a fixture parent " + strings.Join(parents, ", ")
 	}
 	raw, absent, why := readFixtureConfig(gitPath)
@@ -793,6 +787,38 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 		return "has linked work trees"
 	}
 	return ""
+}
+
+// underFixtureParent reports whether a repository, given as path elements below
+// the tree, sits below a fixture parent, and with allowRemote inside a numbered
+// pytest run there.
+func underFixtureParent(elems []string, parents []string, allowRemote bool) bool {
+	for i, e := range elems[:len(elems)-1] {
+		if retentionNameMatches(e, parents) && (!allowRemote || (i+2 < len(elems) && pytestRunDir.MatchString(elems[i+1]))) {
+			return true
+		}
+	}
+	return false
+}
+
+// retentionOtherRepo returns why a repository with no .git keeps the tree, or
+// "": a bare one (homeLanesBareRepo), a .hg or a .jj. Its commits may be nowhere
+// else. A bare one under a fixture parent is a test's remote, and one inside a
+// .git was judged with it.
+func retentionOtherRepo(tree, walked string, d fs.DirEntry, parents []string, allowRemote bool) string {
+	switch {
+	case !d.IsDir():
+		return ""
+	case d.Name() == ".hg" || d.Name() == ".jj":
+		return "a " + d.Name() + " repository"
+	case !homeLanesBareRepo(walked):
+		return ""
+	}
+	rel, err := filepath.Rel(tree, walked)
+	if err == nil && (homeLanesInGitDir(rel) || underFixtureParent(strings.Split(rel, string(os.PathSeparator)), parents, allowRemote)) {
+		return ""
+	}
+	return "a bare repository"
 }
 
 // Test seams for reading one .git/config.
@@ -1143,6 +1169,13 @@ func (p *RetentionPlugin) Cleanup(ctx context.Context, level CleanupLevel, cfg *
 		}
 		if why := p.recheck(ctx, cfg, c, fresh); why != "" {
 			logger.Info("retention keeps tree at removal time", "rule", c.rule, "path", t.Path, "reason", why)
+			continue
+		}
+		if why := fresh.arrived(ctx, t.Path); why != "" {
+			logger.Info("retention keeps tree at removal time", "rule", c.rule, "path", t.Path, "reason", why)
+			if fresh.complete() != "" {
+				fresh = nil // take a whole inventory for the next one
+			}
 			continue
 		}
 		if err := p.remove(t.Path); err != nil {

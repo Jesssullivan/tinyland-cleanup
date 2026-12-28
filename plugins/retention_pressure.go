@@ -27,7 +27,8 @@ package plugins
 //   - it is a mount point: its device is not the root's;
 //   - the base tmp_agents guards keep it: the agent-session deny, another
 //     user, dev_artifacts.protect_paths, a mount crossing, a non-fixture
-//     .git, Git custody, the walk bound, an agent-session directory inside;
+//     .git, a bare repository, Git custody, the walk bound, an agent-session
+//     directory inside;
 //   - a live process has a cwd, open file, mapping, executable or command
 //     line under it, or a TMPDIR, TMP, TEMP, TEMPDIR or NIX_BUILD_TOP value
 //     in its exec-time environment pointing inside it;
@@ -50,6 +51,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -373,6 +375,15 @@ func (p *RetentionPlugin) pressureRoot(ctx context.Context, cfg *config.Config, 
 		if cur2, err := os.Lstat(e.path); err != nil || !os.SameFile(e.info, cur2) {
 			continue
 		}
+		if why := view.activity.arrived(ctx, e.path); why != "" {
+			if logger != nil {
+				logger.Info("retention pressure keeps entry at removal time", "path", e.path, "reason", why)
+			}
+			if view.activity.complete() != "" {
+				freshAt = time.Time{} // take a whole inventory before the next one
+			}
+			continue
+		}
 		if err := p.remove(e.path); err != nil {
 			if logger != nil {
 				logger.Warn("retention pressure could not remove entry", "path", e.path, "error", err)
@@ -494,7 +505,8 @@ func (p *RetentionPlugin) decidePressure(ctx context.Context, cfg *config.Config
 		if limit > 0 && stats.entries > limit {
 			return fmt.Errorf("walk bound %d exceeded", limit)
 		}
-		if walked != path && retentionNameMatches(d.Name(), keep) {
+		// A top-level file is judged by its own name, a folder by what it holds.
+		if (walked != path || !d.IsDir()) && retentionNameMatches(d.Name(), keep) {
 			return errors.New("holds keep marker " + d.Name())
 		}
 		if d.Name() == ".git" {
@@ -502,6 +514,9 @@ func (p *RetentionPlugin) decidePressure(ctx context.Context, cfg *config.Config
 				return errors.New("contains a Git repository (.git): Git custody (" + why + ")")
 			}
 			stats.fixtureRepos++
+		}
+		if why := retentionOtherRepo(path, walked, d, cfg.Retention.TmpAgents.FixtureRepoParents, false); why != "" {
+			return errors.New("kept for Git custody: " + why)
 		}
 		if walked != path && d.IsDir() && isAgentSessionDir(walked) {
 			return errors.New("contains agent-session directory " + d.Name() + " (TIN-5268)")
@@ -626,15 +641,7 @@ func pressureShells(a *bbActivity, root string) retentionShells {
 		if rc == "" {
 			continue
 		}
-		dir := filepath.Dir(rc)
-		in := false
-		for _, r := range roots {
-			if dir == r {
-				in = true
-				break
-			}
-		}
-		if !in {
+		if dir := filepath.Dir(rc); !slices.Contains(roots, dir) && !slices.Contains(roots, resolvedOrSelf(dir)) {
 			continue
 		}
 		s := out[root]

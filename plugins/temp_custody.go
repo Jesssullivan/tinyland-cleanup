@@ -190,10 +190,12 @@ var (
 // A process that could not be read is looked at again a few times before it
 // counts (procRounds).
 //
-// A root is also held by an environment that names it (retentionEnvVars) and
-// by a running process with the pid in its nix-develop-<pid>-<n> name. An empty
-// root shows no other sign that it is the TMPDIR of a live shell. A pid that
-// was used again keeps its root too.
+// A root is also held by an environment that names it (retentionEnvVars), by a
+// running process with the pid in its nix-develop-<pid>-<n> name, and by an idle
+// interactive shell that may have it as TMPDIR (holdShellRoots). An empty root
+// shows no other sign that it is the TMPDIR of a live shell. A pid that was
+// used again keeps its root too. A container holds what it has mounted, and
+// what its processes use there (procNamespaces).
 func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []string, home string, okComms, okUnits []string) (map[string]string, error) {
 	roots := map[string]string{}
 	ok := procCommSet(okComms)
@@ -203,7 +205,16 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 	// per inventory.
 	mapped := map[string]string{}
 	develop := developRoots(scanRoots)
+	hold := func(path, why string) {
+		if root := tempArtifactRootUnder(path, scanRoots); root != "" {
+			roots[root] = why
+		}
+	}
+	ns := newProcNamespaces(proc, scanRoots, hold)
+	var shells []bbProc
 	unread, err := procRounds(ctx, proc, func(pid int, process string) string {
+		// A container of any user may have a root mounted.
+		mounts, nsErr := ns.table(pid, process)
 		status, err := os.ReadFile(filepath.Join(process, "status"))
 		if os.IsNotExist(err) {
 			return ""
@@ -258,6 +269,20 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 			}
 			if root != "" {
 				roots[root] = how + " held by pid " + strconv.Itoa(pid)
+			}
+			if mounts != nil {
+				for _, p := range ns.translate(mounts, path) {
+					hold(p, how+" held by pid "+strconv.Itoa(pid)+" through a mount")
+				}
+			}
+		}
+		if nsErr != nil {
+			return fmt.Sprintf("mount table of owned process unavailable: pid %d", pid)
+		}
+		if raw, err := os.ReadFile(filepath.Join(process, "cmdline")); err == nil {
+			cmdline := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
+			if retentionRcFile(cmdline) != "" {
+				shells = append(shells, bbProc{pid: pid, cmdline: cmdline, start: procStartTime(proc, process)})
 			}
 		}
 		for _, root := range develop[pid] {
@@ -314,7 +339,32 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 	if len(unread) > 0 {
 		return roots, errors.New(unread[0])
 	}
-	return roots, nil
+	return roots, holdShellRoots(roots, shells, scanRoots)
+}
+
+// holdShellRoots holds the roots that may be the TMPDIR of an idle interactive
+// `nix develop` shell. Such a shell sets its TMPDIR after it starts, so its
+// environment does not show it (see retentionShells).
+func holdShellRoots(roots map[string]string, shells []bbProc, scanRoots []string) error {
+	if len(shells) == 0 {
+		return nil
+	}
+	for _, scan := range scanRoots {
+		held := pressureShells(&bbActivity{procs: shells}, scan)
+		if len(held) == 0 {
+			continue
+		}
+		entries, err := tempScanRootsOldestFirst(scan)
+		if err != nil {
+			return err
+		}
+		for _, e := range entries {
+			if why := held.holds(scan, e); why != "" {
+				roots[e.path] = why
+			}
+		}
+	}
+	return nil
 }
 
 // developRoots maps the pid in each nix-develop-<pid>-<n> name directly under
@@ -528,6 +578,7 @@ var (
 //     ref, or a probe that fails or runs past its timeout keep the root. A
 //     bare repository, a .hg or .jj, or more than homeLanesMaxCheckouts
 //     checkouts keep it unprobed (homeLanesRepoCheck);
+//   - an agent-session directory inside keeps it (TIN-5268);
 //   - an unreadable entry, or a walk cut by its entry or time bound, keeps it.
 //
 // The walk reads modification times only. A file read but not written does
@@ -552,6 +603,9 @@ func (p *DevArtifactsPlugin) nixTempRootContentKeepReason(ctx context.Context, r
 		}
 		if err := homeLanesRepoCheck(root, path, entry, &checkouts); err != nil {
 			return err
+		}
+		if path != root && entry.IsDir() && isAgentSessionDir(path) {
+			return fmt.Errorf("agent-session directory %s inside (TIN-5268)", entry.Name())
 		}
 		info, err := entry.Info()
 		if err != nil {

@@ -317,7 +317,9 @@ dev_artifacts:
   incomplete").
   On Linux a process also holds a root that its `TMPDIR`, `TMP`, `TEMP`,
   `TEMPDIR` or `NIX_ATTRS_*_FILE` names, and the `nix-develop-<pid>-<n>` root
-  that carries its pid.
+  that carries its pid. An idle interactive `nix develop` shell exports its
+  `TMPDIR` after it starts. The lane keeps every `nix-shell.*` and
+  `nix-develop-*` root that was made after the first such shell started.
 - `temp_uninspectable_ok_comms` lists the exceptions: command names (the
   `comm` field of `/proc/<pid>/stat`) of same-user processes the kernel does
   not let the user inspect and that never work inside a temp root. The default
@@ -363,7 +365,8 @@ dev_artifacts:
   age, or when a Git checkout inside has uncommitted or untracked changes, a
   stash, linked work trees or commits missing from every remote-tracking ref,
   the questions `home_lanes` asks of a stale work entry. A bare repository, a
-  `.hg` or `.jj`, a git probe that fails or runs past its timeout, an
+  `.hg` or `.jj`, an agent-session directory (TIN-5268), a git probe that
+  fails or runs past its timeout, an
   unreadable entry, or a walk over 100,000 entries or 5 seconds also keeps
   it. The plan gives the reason as `Nix temporary root kept: ...`. Immediately
   before each removal the lane checks the root again: identity, protect
@@ -454,7 +457,8 @@ are read:
 - none of its mount ids is in the mount table of the daemon or of pid 1;
 - it has a pid namespace of its own and not the host's `/proc`;
 - its table has a mount at `/`, and every mount is a virtual, disk or overlay
-  file system. Overlay layers are compared as well. A network, fuse or loop
+  file system. Overlay layers, and the host mount each one is on, are compared
+  as well. A network, fuse or loop
   mount, or an overlay with a relative or missing layer, proves nothing;
 - its start time and cgroup are the same before and after.
 
@@ -470,6 +474,34 @@ opened and handed to the pod as a descriptor.
 A process that is starting or exiting refuses a read for an instant. An
 unreadable process is therefore read again, five times in all over three
 seconds. One that is gone, or that can be read by then, no longer counts.
+
+### Containers and the process inventory
+
+The kernel prints a process's `cwd`, `root`, open files and mappings as paths of
+its own mount namespace. A container with `/srv/tmp/job` mounted at `/data` shows
+`/data`, and one rooted in that folder shows `/`. On sting on December 28, 2026
+three nginx processes and one java process ran that way from folders of the temp
+root, and the inventory held nothing for them.
+
+On Linux every inventory therefore reads `/proc/<pid>/mountinfo` of each process
+in another mount namespace, once per namespace and for every user:
+
+- a folder inside a root that such a namespace, or this host, mounts anywhere is
+  held, and so is one that backs an overlay layer there;
+- a namespace that mounts the whole root, or more, holds nothing by that alone.
+  Each path of its processes that can be read is translated to the folder it is
+  on this host.
+
+A process of this user whose table cannot be read makes the inventory
+incomplete.
+
+### Processes that start during a pass
+
+An inventory may be 30 seconds old when `retention` removes a tree. On Linux the
+two `retention` passes read the processes that started since, right before each
+removal. A tree one of them holds stays. One that cannot be read keeps the tree,
+and the next tree gets a new inventory. A process that the inventory already
+read, and that first uses an old folder in those 30 seconds, is not seen.
 
 ### SSH sessions and the process inventory
 

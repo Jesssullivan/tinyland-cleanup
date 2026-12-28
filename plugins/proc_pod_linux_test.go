@@ -101,13 +101,16 @@ func TestUnreadablePodProcessBlocksOnlyWhatItMounts(t *testing.T) {
 			f.mounts("911 900 0:98 / /o rw - overlay overlay rw,lowerdir=l/ABC:l/DEF\n")
 		}, unknown: true},
 		"overlay without layers": {change: func(f *podFixture) { f.mounts("911 900 0:98 / /o rw - overlay overlay rw\n") }, unknown: true},
-		"network file system":    {change: func(f *podFixture) { f.mounts("911 900 0:98 / /n rw - nfs4 host:/x rw\n") }, unknown: true},
-		"fuse":                   {change: func(f *podFixture) { f.mounts("911 900 0:98 / /n rw - fuse.sshfs x rw\n") }, unknown: true},
-		"loop device":            {change: func(f *podFixture) { f.mounts("911 900 7:1 / /n rw - ext4 /dev/loop1 rw\n") }, unknown: true},
-		"the host's /proc":       {change: func(f *podFixture) { f.mounts("911 900 0:24 / /host/proc rw - proc proc rw\n") }, unknown: true},
-		"the host's namespace":   {change: func(f *podFixture) { f.mounts("20 1 " + f.dev + " /var/lib/pods /x rw - xfs /dev/disk rw\n") }, unknown: true},
-		"no root mount":          {change: func(f *podFixture) { f.write("4242/mountinfo", "902 900 0:101 / /tmp rw - tmpfs tmpfs rw\n") }, unknown: true},
-		"empty table":            {change: func(f *podFixture) { f.write("4242/mountinfo", "") }, unknown: true},
+		"overlay layer on a host fuse mount": {change: func(f *podFixture) {
+			f.write("self/mountinfo", "20 1 "+f.dev+" / / rw shared:1 - xfs /dev/disk rw\n21 20 0:24 / /proc rw - proc proc rw\n22 20 0:77 / /var/lib/pods rw - fuse.x x rw\n")
+		}, unknown: true},
+		"network file system":  {change: func(f *podFixture) { f.mounts("911 900 0:98 / /n rw - nfs4 host:/x rw\n") }, unknown: true},
+		"fuse":                 {change: func(f *podFixture) { f.mounts("911 900 0:98 / /n rw - fuse.sshfs x rw\n") }, unknown: true},
+		"loop device":          {change: func(f *podFixture) { f.mounts("911 900 7:1 / /n rw - ext4 /dev/loop1 rw\n") }, unknown: true},
+		"the host's /proc":     {change: func(f *podFixture) { f.mounts("911 900 0:24 / /host/proc rw - proc proc rw\n") }, unknown: true},
+		"the host's namespace": {change: func(f *podFixture) { f.mounts("20 1 " + f.dev + " /var/lib/pods /x rw - xfs /dev/disk rw\n") }, unknown: true},
+		"no root mount":        {change: func(f *podFixture) { f.write("4242/mountinfo", "902 900 0:101 / /tmp rw - tmpfs tmpfs rw\n") }, unknown: true},
+		"empty table":          {change: func(f *podFixture) { f.write("4242/mountinfo", "") }, unknown: true},
 		"host pid namespace": {change: func(f *podFixture) {
 			f.write("4242/status", "Name:\tpause\nPPid:\t9\nNSpid:\t4242\n")
 		}, unknown: true},
@@ -348,5 +351,48 @@ func TestTempLaneReadsTheEnvironmentAndTheDevelopPid(t *testing.T) {
 	}
 	if _, err := temporaryRootActivityFromProc(context.Background(), proc, []string{tree}, "/home/x", nil, nil); err == nil || !strings.Contains(err.Error(), "environment unavailable: pid 80") {
 		t.Fatalf("err = %v", err)
+	}
+}
+
+// The proof is about one process. A pid that changed hands while its table was
+// read proves nothing.
+func TestPodProofNeedsTheSameProcessAtTheEnd(t *testing.T) {
+	for name, change := range map[string]func(f *podFixture){
+		"another start time": func(f *podFixture) {
+			f.write("4242/stat", "4242 (pause) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 778 0 0\n")
+		},
+		"another cgroup": func(f *podFixture) { f.write("4242/cgroup", "0::/user.slice/x.scope\n") },
+		"no change":      func(*podFixture) {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newPodFixture(t)
+			table := filepath.Join(f.dir, "mountinfo")
+			body, err := os.ReadFile(table)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Remove(table); err != nil {
+				t.Fatal(err)
+			}
+			if err := syscall.Mkfifo(table, 0o600); err != nil {
+				t.Skip("no fifo here: ", err)
+			}
+			done := make(chan struct{})
+			go func() { // the read of the table waits for this
+				defer close(done)
+				w, err := os.OpenFile(table, os.O_WRONLY, 0)
+				if err != nil {
+					return
+				}
+				change(f)
+				_, _ = w.Write(body)
+				w.Close()
+			}()
+			_, err = procPodReach(f.proc, f.dir, []string{f.tree})
+			<-done
+			if (err != nil) != (name != "no change") {
+				t.Fatalf("err = %v", err)
+			}
+		})
 	}
 }
