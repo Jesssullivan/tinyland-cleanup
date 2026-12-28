@@ -292,8 +292,9 @@ func TestProcLocksHolderParsesAndIgnoresSelf(t *testing.T) {
 	}
 }
 
-// The skip is opt-in: retention and shm_scratch have not read whether an agent
-// socket can sit under their roots, so the same session still refuses them.
+// The skip is opt-in: shm_scratch has not read whether an agent socket can sit
+// under its roots, so the same session still refuses it. retention reads it
+// (TestSessionPassesRetentionOnlyWithTheSocketTable).
 func TestBBScanProcSkipsProvenSessionOnlyWhenAsked(t *testing.T) {
 	uid := sshdFixtureUID()
 	tree := newFakeProcTree(t)

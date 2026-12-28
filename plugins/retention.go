@@ -225,6 +225,8 @@ func (p *RetentionPlugin) activityOptions(cfg *config.Config, roots []string) bb
 		EnvVars:     retentionEnvVars,
 		// tmpTreeHold compares them with the age of a nix-shell.* tree.
 		StartTimes: cfg.Retention.TmpAgents.Enabled,
+		// Someone is logged in over SSH most of the time.
+		SSHDSessionSockets: true,
 	}
 }
 
@@ -281,6 +283,9 @@ func (p *RetentionPlugin) evaluate(ctx context.Context, cfg *config.Config) *ret
 		}
 		if len(activity.pods) > 0 {
 			pass.metadata["activity.pod_processes"] = strconv.Itoa(len(activity.pods))
+		}
+		if len(activity.skipped) > 0 {
+			pass.metadata["activity.ssh_sessions"] = strconv.Itoa(len(activity.skipped))
 		}
 		deny := p.hostState(cfg, activity).deny
 		git := newDevArtifactGitTracker()

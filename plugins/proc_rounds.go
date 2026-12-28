@@ -13,9 +13,12 @@ import (
 // read for an instant. Lab sting 2026-12-28: one such git process made a whole
 // bazel_bases cycle remove nothing. procRounds looks at a process that could
 // not be read again, a bounded number of times, before it counts.
-const procReadRounds = 3
+const procReadRounds = 5
 
-// procRoundDelay is the wait between two rounds. Tests may shorten it.
+// procRoundDelay is the wait before the second round. It doubles for each later
+// one, so the rounds span three seconds: on a host at load 120 an exiting
+// process refused reads for longer than half a second. Only a scan that would
+// otherwise fail waits. Tests may shorten it.
 var procRoundDelay = 200 * time.Millisecond
 
 // procRounds calls inspect once for every process under procRoot, then again,
@@ -33,7 +36,7 @@ func procRounds(ctx context.Context, procRoot string, inspect func(pid int, dir 
 	open := map[int]string{}
 	for round := 0; round < procReadRounds; round++ {
 		if round > 0 {
-			timer := time.NewTimer(procRoundDelay)
+			timer := time.NewTimer(procRoundDelay << (round - 1))
 			select {
 			case <-ctx.Done():
 				timer.Stop()

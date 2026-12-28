@@ -14,6 +14,8 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+
+	"github.com/Jesssullivan/tinyland-cleanup/config"
 )
 
 // podFixture is a /proc with a host mount table and one unreadable process of
@@ -155,6 +157,54 @@ func TestUnreadableHostProcessStillBlocks(t *testing.T) {
 	f.write("5151/mountinfo", "20 1 "+f.dev+" / / rw - xfs /dev/disk rw\n")
 	denyProcReads(t, []string{d}, []string{d})
 	if why := f.scan().complete(); !strings.Contains(why, "pid 5151 (bash) fd unreadable") || strings.Contains(why, "4242") {
+		t.Fatalf("complete() = %q", why)
+	}
+}
+
+// retention lets a proven SSH session process pass, and reads the one thing it
+// could have under a root: a forwarded agent socket.
+func TestSessionPassesRetentionOnlyWithTheSocketTable(t *testing.T) {
+	uid, tree, root := sshdFixtureUID(), newFakeProcTree(t), t.TempDir()
+	session := addSSHDChain(tree, 3001, uid)
+	denyProcReads(t, []string{session}, []string{session})
+	opts := (&RetentionPlugin{}).activityOptions(config.DefaultConfig(), []string{root})
+	scan := func() *bbActivity { return bbScanProc(context.Background(), tree.dir, -1, uid, opts) }
+	if why := scan().complete(); !strings.Contains(why, "unix socket table unreadable") {
+		t.Fatalf("no socket table: complete() = %q", why)
+	}
+	if err := os.MkdirAll(filepath.Join(tree.dir, "net"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	table := "Num RefCount Protocol Flags Type St Inode Path\n0: 00000002 00000000 00010000 0001 01 9 " + root + "/ssh-x/agent.1\n"
+	if err := os.WriteFile(filepath.Join(tree.dir, "net", "unix"), []byte(table), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a := scan()
+	if why := a.complete(); why != "" {
+		t.Fatalf("incomplete: %s", why)
+	}
+	if len(a.blockers(root+"/ssh-x")) == 0 || len(a.blockers(root+"/nix-shell.a")) != 0 || len(a.skipped) != 1 {
+		t.Fatalf("held %v, skipped %v", a.held, a.skipped)
+	}
+}
+
+// The kernel lists the fd directory of such a process and refuses the links.
+// That is not a process with nothing open.
+func TestRefusedFdLinkIsAnUnreadableProcess(t *testing.T) {
+	proc := t.TempDir()
+	d := retFakeProc(t, proc, "61", "")
+	if err := os.Symlink("/srv/x", filepath.Join(d, "fd", "3")); err != nil {
+		t.Fatal(err)
+	}
+	readlink := tempProcReadlink
+	t.Cleanup(func() { tempProcReadlink = readlink })
+	tempProcReadlink = func(path string) (string, error) {
+		if strings.HasPrefix(path, filepath.Join(d, "fd")) {
+			return "", &fs.PathError{Op: "readlink", Path: path, Err: fs.ErrPermission}
+		}
+		return readlink(path)
+	}
+	if why := bbScanProc(context.Background(), proc, -1, os.Geteuid(), bbActivityOptions{}).complete(); !strings.Contains(why, "pid 61 (bash) fd unreadable") {
 		t.Fatalf("complete() = %q", why)
 	}
 }

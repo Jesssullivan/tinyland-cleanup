@@ -137,6 +137,11 @@ type bbActivityOptions struct {
 	// so a lane sets this only after reading whether its roots could contain
 	// one. Linux only: Darwin reads no /proc.
 	SkipSSHDSessions bool
+	// SSHDSessionSockets lets the same proven session process pass, for a lane
+	// whose roots could hold its forwarded agent socket: the kernel's socket
+	// table is read too, and a path bound under the roots holds its tree. An
+	// unreadable table leaves the inventory incomplete.
+	SSHDSessionSockets bool
 	// RequireLsofSameUser (Darwin) makes the inventory incomplete when a
 	// live, non-zombie process of this user whose comm is not in OKComms is
 	// missing from the lsof listing: lsof could not read its files. Pin

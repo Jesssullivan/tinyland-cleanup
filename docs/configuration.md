@@ -468,8 +468,8 @@ the count as `inventory_pods`, and the retention plan as
 opened and handed to the pod as a descriptor.
 
 A process that is starting or exiting refuses a read for an instant. An
-unreadable process is therefore read again, three times in all with 200 ms
-between. One that is gone, or that can be read by then, no longer counts.
+unreadable process is therefore read again, five times in all over three
+seconds. One that is gone, or that can be read by then, no longer counts.
 
 ### SSH sessions and the process inventory
 
@@ -524,9 +524,12 @@ A base is rebuildable, so the cost is a rebuild. The old protection was
 accidental: the refusal came from the session process and read nothing about the
 base.
 
-`retention`, `shm_scratch`, the temp lane and the Nix root listing do not use
-this rule. A session process can hold a forwarded agent socket, and each of those
-lanes has to read whether its roots can contain one.
+A session process can hold a forwarded agent socket, so a lane has to read
+whether its roots can contain one. `retention` does: with a proven session open
+it reads every path bound in `/proc/net/unix`, and a socket under a root holds
+its tree. If that table cannot be read, every tree stays. An in-process SFTP
+server is a child of the session process, fails the proof and keeps every tree.
+`shm_scratch`, the temp lane and the Nix root listing do not use this rule.
 
 ## Source of Truth
 

@@ -210,7 +210,8 @@ immediately before removal:
 - the process inventory is incomplete (a same-user process whose fds or
   environment cannot be read, other than `uninspectable_ok_comms`). The pass
   logs one warning, `every tree kept`, with the process. A pod process keeps
-  only what its mounts reach (see
+  only what its mounts reach, and a proven SSH session process only the trees
+  with a socket bound in them (see
   [Configuration](configuration.md#pod-processes-and-the-process-inventory));
 - it belongs to another user, crosses a mount, or contains `.git` or
   agent-session data (TIN-5268). One exception, `tmp_agents` only (operator

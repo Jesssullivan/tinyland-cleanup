@@ -5,7 +5,9 @@ package plugins
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -74,7 +76,8 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 // which keeps every base (R-C622 own_uninspectable). The exceptions are a
 // zombie, a listed comm, a process in a listed user unit (opts.OKUnits) and,
 // for a lane that sets SkipSSHDSessions, a process the kernel's own parent
-// chain proves is an SSH session process. That one is recorded in skipped.
+// chain proves is an SSH session process. That one is recorded in skipped. A
+// lane that sets SSHDSessionSockets lets it pass too and reads bound sockets.
 //
 // A pod process whose mounts show what it could use (procPodReach) blocks only
 // that: a.reach names it. A process that cannot be read is looked at again a
@@ -111,6 +114,13 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 		return a
 	}
 	a.incomplete = append(a.incomplete, unread...)
+	if opts.SSHDSessionSockets && len(a.skipped) > 0 {
+		if raw, err := os.ReadFile(filepath.Join(procRoot, "net", "unix")); err == nil {
+			bbIndexBoundSockets(a, string(raw), opts.Within)
+		} else {
+			a.incomplete = append(a.incomplete, "unix socket table unreadable: "+err.Error())
+		}
+	}
 	if opts.UseLsof && opts.Lsof != "" {
 		bbLsofIndex(ctx, a, opts)
 		if a.lsofError != "" && opts.LsofOptional && ctx.Err() == nil {
@@ -128,12 +138,31 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 // bbReadProc indexes what one process holds. It returns why the process could
 // not be read when that leaves the inventory incomplete, else "".
 func bbReadProc(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnits map[string]bool, opts bbActivityOptions) string {
+	// The kernel lists the fd directory of a process with this uid even when it
+	// refuses every link in it, so one refused link is an unreadable process.
+	var refused error
 	for _, link := range []string{"cwd", "root"} {
-		if t, err := os.Readlink(filepath.Join(d, link)); err == nil && t != "/" {
+		t, err := tempProcReadlink(filepath.Join(d, link))
+		if errors.Is(err, fs.ErrPermission) {
+			refused = err
+		} else if err == nil && t != "/" {
 			a.index(t, fmt.Sprintf("pid %d %s is %s", pid, link, t), opts.Within)
 		}
 	}
 	fds, ferr := tempProcReadDir(filepath.Join(d, "fd"))
+	for _, fd := range fds {
+		t, err := tempProcReadlink(filepath.Join(d, "fd", fd.Name()))
+		if errors.Is(err, fs.ErrPermission) {
+			refused = err
+			break
+		}
+		if err == nil && strings.HasPrefix(t, "/") {
+			a.index(t, fmt.Sprintf("pid %d holds %s", pid, t), opts.Within)
+		}
+	}
+	if ferr == nil {
+		ferr = refused
+	}
 	if ferr != nil {
 		if os.IsNotExist(ferr) || !bbOwnedBy(d, uid) {
 			return ""
@@ -145,7 +174,7 @@ func bbReadProc(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnit
 			return ""
 		case inUnit && okUnits[unit]:
 			return ""
-		case opts.SkipSSHDSessions && procIsSSHDSessionChild(procRoot, pid, uid):
+		case (opts.SkipSSHDSessions || opts.SSHDSessionSockets) && procIsSSHDSessionChild(procRoot, pid, uid):
 			a.skipped = append(a.skipped, pid)
 			return ""
 		case a.indexPod(procRoot, d, pid, comm, opts.Within):
@@ -156,11 +185,6 @@ func bbReadProc(a *bbActivity, procRoot, d string, pid, uid int, okComms, okUnit
 			return fmt.Sprintf("pid %d (%s) in unit %s fd unreadable: %v", pid, comm, unit, ferr)
 		}
 		return fmt.Sprintf("pid %d (%s) fd unreadable: %v", pid, comm, ferr)
-	}
-	for _, fd := range fds {
-		if t, err := os.Readlink(filepath.Join(d, "fd", fd.Name())); err == nil && strings.HasPrefix(t, "/") {
-			a.index(t, fmt.Sprintf("pid %d holds %s", pid, t), opts.Within)
-		}
 	}
 	why := ""
 	if len(opts.EnvVars) > 0 {

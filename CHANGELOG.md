@@ -14,7 +14,16 @@ All notable changes to this project will be documented in this file.
   prove it is in a pod. Any other unreadable process of the user still blocks.
   See [Configuration](docs/configuration.md#pod-processes-and-the-process-inventory).
 - **A process that is starting or exiting no longer refuses a cycle.** An
-  unreadable process is read three times, 200 ms apart, before it counts.
+  unreadable process is read five times over three seconds before it counts.
+- **A refused descriptor link counts as an unreadable process.** The kernel
+  lists the `fd` directory of a pod process with the daemon's uid and refuses
+  the links in it. `bazel_bases` and the other lanes that read no environment
+  skipped those links and took the process for one with nothing open.
+- **An open SSH session no longer stops `retention`.** The proof that
+  `bazel_bases` uses applies, and `retention` also reads the kernel's socket
+  table: a forwarded agent socket under a root holds its tree. Any other
+  unreadable sshd process still blocks. The temp lane and `shm_scratch` keep
+  their rule.
 - **A failed `lsof` listing no longer refuses a Bazel cycle on Linux.** `/proc`
   has given every process of the user by then. The unix socket table replaces
   what `lsof` adds, and an unreadable table still refuses. Pin expiry and
