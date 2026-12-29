@@ -53,6 +53,7 @@ func bbAccessTime(info os.FileInfo) (time.Time, bool) {
 // fails, the inventory is incomplete and every base is kept.
 func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 	a := newBBActivity()
+	a.scope = runScopeFrom(ctx)
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		a.incomplete = append(a.incomplete, "cannot list processes: "+err.Error())

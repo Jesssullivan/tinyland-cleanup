@@ -143,6 +143,7 @@ func watchPlugin[T any](d *daemon, ctx context.Context, p plugins.Plugin, fn fun
 	deadline := started.Add(timeout)
 	probe, reclaim := d.execTimeouts(name)
 	scope := plugins.NewRunScope(name, deadline, probe, reclaim)
+	defer func() { d.noteInventory(name, scope) }()
 	pctx, cancel := context.WithDeadline(plugins.WithRunScope(ctx, scope), deadline)
 	defer cancel()
 

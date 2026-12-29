@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -68,6 +69,47 @@ type RunScope struct {
 	lastStarted time.Time
 	wedged      []string
 	killed      map[string]bool
+	refusals    []string
+	userManager string
+}
+
+// NoteInventoryRefusal records on the plugin run ctx belongs to that a process
+// inventory was incomplete, for the line at the end of the cycle.
+func NoteInventoryRefusal(ctx context.Context, why string) {
+	runScopeFrom(ctx).noteRefusal(why)
+}
+
+// noteRefusal records that a process inventory of this run was incomplete.
+func (s *RunScope) noteRefusal(why string) {
+	if s == nil || why == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.refusals) < 3 && !slices.Contains(s.refusals, why) {
+		s.refusals = append(s.refusals, why)
+	}
+}
+
+// noteUserManager records how an inventory of this run proved the user manager.
+func (s *RunScope) noteUserManager(note string) {
+	if s == nil || note == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.userManager = note
+}
+
+// Inventory returns the first few reasons why a process inventory of this run
+// was incomplete, and how the user manager passed when it did.
+func (s *RunScope) Inventory() (refusals []string, userManager string) {
+	if s == nil {
+		return nil, ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.refusals...), s.userManager
 }
 
 // NewRunScope returns the scope for one run of plugin. deadline is the

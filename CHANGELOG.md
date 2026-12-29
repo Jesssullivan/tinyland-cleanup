@@ -4,6 +4,26 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The systemd user manager no longer refuses every Linux inventory
+  (TIN-7495).** 0.5.6 counts a refused descriptor link as an unreadable process.
+  The user manager holds `CAP_WAKE_ALARM`, so the kernel refuses its links to
+  its own user for good, and `bazel_bases`, the Bazel repository contents dedupe
+  and Nix pin expiry removed nothing. Honey's first 0.5.6 cycle refused on
+  December 28, 2026. The manager and its `(sd-pam)` helper now pass in every
+  lane when the system manager's own record of `user@<uid>.service` proves them.
+  A name, a control group or a pid alone proves nothing, and any other
+  unreadable process still refuses. See
+  [Configuration](docs/configuration.md#user-manager-proof).
+
+### Added
+
+- **A refusal shows at the end of its cycle.** One warning,
+  `cleanup cycle refused removals: a process inventory was incomplete`, names
+  each plugin and the pid and reason. The cycle report carries the same in
+  `inventory_refusals`, and `user_manager` says how the manager passed.
+
 ## [0.5.6] - 2026-12-28
 
 ### Fixed

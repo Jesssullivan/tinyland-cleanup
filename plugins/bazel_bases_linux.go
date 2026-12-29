@@ -83,8 +83,15 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 // that: a.reach names it. A process that cannot be read is looked at again a
 // few times (procRounds), because one that is starting or exiting refuses a
 // read for an instant.
+//
+// The systemd user manager and its helper pass in every lane when the system
+// manager's record proves them (procUserManager), whatever the lists say. What
+// they hold stays unread, but for the sockets they could have bound: those are
+// in the kernel's table, which is then read.
 func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActivityOptions) *bbActivity {
 	a := newBBActivity()
+	a.scope = runScopeFrom(ctx)
+	a.manager = newProcUserManager(ctx, procRoot, uid)
 	okComms := procCommSet(opts.OKComms)
 	okUnits := procCommSet(opts.OKUnits)
 	at := map[int]int{} // pid to its place in a.procs
@@ -109,7 +116,7 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 		return bbReadProc(a, ns, procRoot, d, pid, uid, okComms, okUnits, opts)
 	}
 	sockets := func() string {
-		if !opts.SSHDSessionSockets || len(a.skipped) == 0 {
+		if a.manager.count() == 0 && (!opts.SSHDSessionSockets || len(a.skipped) == 0) {
 			return ""
 		}
 		raw, err := os.ReadFile(filepath.Join(procRoot, "net", "unix"))
@@ -120,7 +127,7 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 		return ""
 	}
 	a.refresh = func(ctx context.Context) string {
-		sessions := len(a.skipped)
+		passed := len(a.skipped) + a.manager.count()
 		unread, err := procRounds(ctx, procRoot, func(pid int, d string) string {
 			if read[pid] {
 				return ""
@@ -130,10 +137,15 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 		if err != nil {
 			unread = append(unread, "process scan failed: "+err.Error())
 		}
-		if len(a.skipped) > sessions {
+		check := a.manager.unchanged
+		if len(a.skipped)+a.manager.count() > passed {
 			if why := sockets(); why != "" {
 				unread = append(unread, why)
 			}
+			check = a.manager.settle
+		}
+		if why := check(); why != "" {
+			unread = append(unread, why)
 		}
 		a.incomplete = append(a.incomplete, unread...)
 		return a.complete()
@@ -150,6 +162,11 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 	a.incomplete = append(a.incomplete, unread...)
 	if why := sockets(); why != "" {
 		a.incomplete = append(a.incomplete, why)
+	}
+	if why := a.manager.settle(); why != "" {
+		a.incomplete = append(a.incomplete, why)
+	} else {
+		a.scope.noteUserManager(a.manager.note())
 	}
 	if opts.UseLsof && opts.Lsof != "" {
 		bbLsofIndex(ctx, a, opts)
@@ -212,6 +229,11 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 		comm, state := procCommState(d)
 		unit, inUnit := procUserUnit(d, uid)
 		switch {
+		case state != "Z" && a.manager.passes(pid, d):
+			if nsErr != nil {
+				return fmt.Sprintf("pid %d mount table unreadable: %v", pid, nsErr)
+			}
+			return ""
 		case state == "Z" || okComms[comm]:
 			return ""
 		case inUnit && okUnits[unit]:
@@ -224,9 +246,9 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 		case inUnit:
 			// Named so the operator can review the unit for an
 			// uninspectable_ok_units list.
-			return fmt.Sprintf("pid %d (%s) in unit %s fd unreadable: %v", pid, comm, unit, ferr)
+			return fmt.Sprintf("pid %d (%s) in unit %s fd unreadable: %v%s", pid, comm, unit, ferr, a.manager.doubt(pid))
 		}
-		return fmt.Sprintf("pid %d (%s) fd unreadable: %v", pid, comm, ferr)
+		return fmt.Sprintf("pid %d (%s) fd unreadable: %v%s", pid, comm, ferr, a.manager.doubt(pid))
 	}
 	if nsErr != nil && bbOwnedBy(d, uid) {
 		return fmt.Sprintf("pid %d mount table unreadable: %v", pid, nsErr)
@@ -279,12 +301,7 @@ func (a *bbActivity) indexPod(procRoot, d string, pid int, comm string, within [
 // bbIndexBoundSockets marks every path a unix socket is bound to, listening or
 // not, from /proc/net/unix text. An lsof listing names the same paths.
 func bbIndexBoundSockets(a *bbActivity, text string, within []string) {
-	for i, line := range strings.Split(text, "\n") {
-		f := strings.Fields(line)
-		if i == 0 || len(f) < 8 || !strings.HasPrefix(f[7], "/") {
-			continue
-		}
-		path := strings.Join(f[7:], " ")
+	for _, path := range boundSocketPaths(text) {
 		a.index(path, "unix socket "+path, within)
 	}
 }

@@ -3007,6 +3007,7 @@ func activeTempArtifactRoots(ctx context.Context, scanPaths []string, home strin
 	roots, err := inspectTemporaryRootActivity(ctx, scanPaths, home, okComms, okUnits, timeout)
 	if err != nil {
 		roots["*"] = "temporary process activity could not be verified: " + err.Error()
+		NoteInventoryRefusal(ctx, roots["*"])
 	}
 	return roots
 }

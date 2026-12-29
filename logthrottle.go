@@ -260,6 +260,9 @@ func reportFingerprint(report cycleReport) string {
 			plugin.SuppressedUntil, plugin.ZeroYieldLifted, plugin.BytesFreed, plugin.ItemsCleaned, plugin.Error,
 			plugin.Wedged, strings.Join(plugin.WedgedCommands, ","))
 	}
+	for _, refusal := range report.InventoryRefusals {
+		fmt.Fprintf(&b, "|r:%s", refusal.Plugin)
+	}
 	return b.String()
 }
 

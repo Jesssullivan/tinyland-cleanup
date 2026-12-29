@@ -188,7 +188,9 @@ var (
 // the paths (procPodReach). What such a process does expose is still recorded.
 //
 // A process that could not be read is looked at again a few times before it
-// counts (procRounds).
+// counts (procRounds). The systemd user manager and its helper pass when the
+// system manager's record proves them (procUserManager). Then a path a unix
+// socket is bound to holds its root too.
 //
 // A root is also held by an environment that names it (retentionEnvVars), by a
 // running process with the pid in its nix-develop-<pid>-<n> name, and by an idle
@@ -212,6 +214,7 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 	}
 	ns := newProcNamespaces(proc, scanRoots, hold)
 	var shells []bbProc
+	manager := newProcUserManager(ctx, proc, os.Geteuid())
 	unread, err := procRounds(ctx, proc, func(pid int, process string) string {
 		// A container of any user may have a root mounted.
 		mounts, nsErr := ns.table(pid, process)
@@ -240,7 +243,7 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 		// could not be read: "" leaves the inventory complete.
 		uninspectable := func(what string) string {
 			comm, state := procCommState(process)
-			if state == "Z" || ok[comm] {
+			if state == "Z" || manager.passes(pid, process) || ok[comm] {
 				return ""
 			}
 			unit, known := procUserUnit(process, uid)
@@ -256,9 +259,9 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 			if known {
 				// Named so the operator can review the unit for
 				// temp_uninspectable_ok_units.
-				return fmt.Sprintf("owned process %s unavailable: pid %d (%s) in unit %s", what, pid, comm, unit)
+				return fmt.Sprintf("owned process %s unavailable: pid %d (%s) in unit %s%s", what, pid, comm, unit, manager.doubt(pid))
 			}
-			return fmt.Sprintf("owned process %s unavailable: pid %d (%s)", what, pid, comm)
+			return fmt.Sprintf("owned process %s unavailable: pid %d (%s)%s", what, pid, comm, manager.doubt(pid))
 		}
 		record := func(path, how string) {
 			path = strings.TrimSuffix(path, " (deleted)")
@@ -338,6 +341,19 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 	}
 	if len(unread) > 0 {
 		return roots, errors.New(unread[0])
+	}
+	if manager.count() > 0 {
+		table, err := os.ReadFile(filepath.Join(proc, "net", "unix"))
+		if err != nil {
+			return roots, fmt.Errorf("unix socket table unreadable: %w", err)
+		}
+		for _, path := range boundSocketPaths(string(table)) {
+			hold(path, "unix socket "+path)
+		}
+		if why := manager.settle(); why != "" {
+			return roots, errors.New(why)
+		}
+		runScopeFrom(ctx).noteUserManager(manager.note())
 	}
 	return roots, holdShellRoots(roots, shells, scanRoots)
 }

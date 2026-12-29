@@ -393,3 +393,48 @@ func TestApplyMemoryLimit(t *testing.T) {
 		t.Fatalf("GOMEMLIMIT in the environment was overridden with %d", got)
 	}
 }
+
+// refusingPlugin reports an incomplete process inventory while why is set.
+type refusingPlugin struct {
+	reportingPlugin
+	why string
+}
+
+func (p *refusingPlugin) Cleanup(ctx context.Context, _ plugins.CleanupLevel, _ *config.Config, _ *slog.Logger) plugins.CleanupResult {
+	plugins.NoteInventoryRefusal(ctx, p.why)
+	return plugins.CleanupResult{Plugin: p.Name()}
+}
+
+// A refusal reaches the end of its own cycle, in the log and in the report,
+// under the plugin that refused. The daemon's log throttle does not fold it.
+func TestCycleEndsWithItsInventoryRefusals(t *testing.T) {
+	var output, log bytes.Buffer
+	refuser := &refusingPlugin{reportingPlugin: reportingPlugin{name: "bazel_bases"}, why: "pid 5000 (sleep) fd unreadable"}
+	d := newWatchdogDaemon(t, &output, "10s", refuser, &countingPlugin{reportingPlugin: reportingPlugin{name: "cache"}})
+	clock := time.Date(2026, 12, 28, 23, 19, 44, 0, time.UTC)
+	d.now = func() time.Time { return clock }
+	d.logger = slog.New(newDedupeHandler(slog.NewTextHandler(&log, nil), newLogThrottle(time.Hour, d.now)))
+	for cycle := 1; cycle <= 2; cycle++ {
+		report, err := d.runCycle(context.Background(), monitor.LevelNone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(report.InventoryRefusals) != 1 || report.InventoryRefusals[0].Plugin != "bazel_bases" ||
+			len(report.InventoryRefusals[0].Reasons) != 1 || report.InventoryRefusals[0].Reasons[0] != refuser.why {
+			t.Fatalf("cycle %d: %+v", cycle, report.InventoryRefusals)
+		}
+		if got := strings.Count(log.String(), "cleanup cycle refused removals"); got != cycle {
+			t.Fatalf("cycle %d: %d refusal lines:\n%s", cycle, got, log.String())
+		}
+		clock = clock.Add(5 * time.Minute)
+	}
+	lines := strings.Split(strings.TrimSpace(log.String()), "\n")
+	if last := lines[len(lines)-1]; !strings.Contains(last, "plugins=bazel_bases") || !strings.Contains(last, "pid 5000 (sleep)") {
+		t.Fatalf("last line %q", last)
+	}
+	refuser.why = ""
+	report, err := d.runCycle(context.Background(), monitor.LevelNone)
+	if err != nil || len(report.InventoryRefusals) != 0 {
+		t.Fatalf("a refusal outlived its cycle: %+v %v", report.InventoryRefusals, err)
+	}
+}

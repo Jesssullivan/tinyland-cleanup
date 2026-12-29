@@ -495,6 +495,60 @@ in another mount namespace, once per namespace and for every user:
 A process of this user whose table cannot be read makes the inventory
 incomplete.
 
+### User manager proof
+
+The kernel lets a process read another's descriptors only when it holds every
+capability the other holds. The systemd user manager holds `CAP_WAKE_ALARM`, so
+its own user can never read them. Its helper `(sd-pam)` is not readable either.
+
+On Linux every inventory passes these two when they are proven, with no setting.
+The daemon runs `/usr/bin/systemctl --system show user@<uid>.service` when a
+scan first meets such a process, and again after the scan. Each call has 5
+seconds. It gets an empty environment, so `PATH` and the bus variables of the
+daemon do not reach it. `systemctl` and the unit's program must be files only
+root can change.
+
+The manager is proven when all of this holds:
+
+- its pid is the unit's `MainPID`, the unit is active and runs as this user;
+- its parent is pid 1, its name is `systemd` and all its uids are this user;
+- its control group is `init.scope` of that unit;
+- its start time in `/proc/<pid>/stat` is no later than
+  `ExecMainStartTimestampMonotonic` and at most 10 seconds earlier.
+
+The helper is proven when the manager is and all of this holds:
+
+- its parent is the manager, its name is `(sd-pam)` and all its uids are this
+  user;
+- it is in the same `init.scope` and has no children;
+- it started no later than `ExecMainHandoffTimestampMonotonic`. systemd forks it
+  before it executes the manager, and every user service starts after that.
+
+Both must have the same start time after the scan. When `systemctl` is missing,
+slow or answers anything else, the process counts as unreadable and the reason
+says why. systemd before 256 gives no handoff time, so the helper is not proven
+there. The start times come from two clocks that differ by the time a machine
+was suspended. A manager that started after a suspend is not proven.
+
+A proven manager is still read where that is possible. Its command line and
+mount table count. Its children are in the same inventory. Every path a unix
+socket is bound to is held, because the manager can hold sockets for a
+`.socket` unit. `bazel_bases` reads the server pid file and the lock of each
+base, and an eligible row lists the proven pids in `user_manager_pids`. Files
+that a service stored with the manager (`FileDescriptorStoreMax=`)
+are not seen.
+
+The name lists (`uninspectable_ok_comms` and its kin) apply as before to a
+process that is not proven. An entry `systemd` or `(sd-pam)` there passes any
+process that takes the name, and this proof makes both entries unnecessary.
+
+### Cycle refusals
+
+A cycle in which any process inventory was incomplete ends with one warning,
+`cleanup cycle refused removals: a process inventory was incomplete`. It names
+the plugins and up to three reasons for each. The report carries the same in
+`inventory_refusals`. The log throttle does not fold this line.
+
 ### Processes that start during a pass
 
 An inventory may be 30 seconds old when `retention` removes a tree. On Linux the

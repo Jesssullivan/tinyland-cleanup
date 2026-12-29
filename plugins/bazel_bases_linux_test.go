@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	"golang.org/x/sys/unix"
+
 	"github.com/Jesssullivan/tinyland-cleanup/config"
 )
 
@@ -61,6 +63,14 @@ func TestBBHelperProcess(t *testing.T) {
 	case "cwd":
 		if err := os.Chdir(path); err != nil {
 			os.Exit(2)
+		}
+	case "hidden":
+		// Takes the name in path and makes its /proc links unreadable.
+		if err := os.WriteFile("/proc/self/comm", []byte(path), 0); err != nil {
+			os.Exit(2)
+		}
+		if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+			os.Exit(3)
 		}
 	case "server":
 		// argv carries --output_base=<base> after "--", like a Bazel server.

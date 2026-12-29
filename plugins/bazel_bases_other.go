@@ -15,8 +15,9 @@ func bbStatfsUsage(string) (bbUsage, error) { return bbUsage{}, errBBUnsupported
 
 func bbAccessTime(os.FileInfo) (time.Time, bool) { return time.Time{}, false }
 
-func bbScanActivity(context.Context, bbActivityOptions) *bbActivity {
+func bbScanActivity(ctx context.Context, _ bbActivityOptions) *bbActivity {
 	a := newBBActivity()
+	a.scope = runScopeFrom(ctx)
 	a.incomplete = append(a.incomplete, errBBUnsupported.Error())
 	return a
 }

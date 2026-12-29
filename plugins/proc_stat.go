@@ -156,6 +156,20 @@ func procIsSSHDSessionChild(procRoot string, pid, uid int) bool {
 	return false
 }
 
+// boundSocketPaths lists the paths unix sockets are bound to, listening or not,
+// from /proc/net/unix text.
+func boundSocketPaths(text string) []string {
+	var paths []string
+	for i, line := range strings.Split(text, "\n") {
+		f := strings.Fields(line)
+		if i == 0 || len(f) < 8 || !strings.HasPrefix(f[7], "/") {
+			continue
+		}
+		paths = append(paths, strings.Join(f[7:], " "))
+	}
+	return paths
+}
+
 // procUserUnit names the systemd user unit whose cgroup holds the process in
 // dir (/proc/<pid> or a fixture), for the user manager of uid. It answers a
 // closed question and returns false for anything else:

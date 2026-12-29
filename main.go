@@ -335,6 +335,9 @@ type daemon struct {
 	// inFlight holds plugin runs the watchdog stopped waiting for, by plugin
 	// name. Only the cycle loop touches it.
 	inFlight map[string]*pluginFlight
+	// refusals and userManager collect noteInventory's notes of one cycle.
+	refusals    []inventoryRefusal
+	userManager string
 	// pluginGrace overrides defaultPluginGrace; tests shorten it.
 	pluginGrace time.Duration
 }
@@ -490,6 +493,7 @@ func (d *daemon) runCycle(ctx context.Context, forcedLevel monitor.CleanupLevel)
 			elapsed = 0
 		}
 		report.CycleDurationMs = elapsed.Milliseconds()
+		d.reportInventory(&report)
 	}()
 
 	assessment := d.assessMounts()
@@ -1025,6 +1029,54 @@ type cycleReport struct {
 	Mounts          []mountReport         `json:"mounts"`
 	PluginFilter    []string              `json:"plugin_filter,omitempty"`
 	Plugins         []pluginCycleReport   `json:"plugins"`
+	// InventoryRefusals lists the plugins whose process inventory was
+	// incomplete this cycle, which kept everything it covers (TIN-7495).
+	InventoryRefusals []inventoryRefusal `json:"inventory_refusals,omitempty"`
+	// UserManager says how the unreadable user manager passed an inventory of
+	// this cycle.
+	UserManager string `json:"user_manager,omitempty"`
+}
+
+// inventoryRefusal is one plugin's first few reasons.
+type inventoryRefusal struct {
+	Plugin  string   `json:"plugin"`
+	Reasons []string `json:"reasons"`
+}
+
+// noteInventory keeps what one plugin run says about its process inventories
+// until the end of the cycle.
+func (d *daemon) noteInventory(plugin string, scope *plugins.RunScope) {
+	reasons, manager := scope.Inventory()
+	if len(reasons) > 0 {
+		d.refusals = append(d.refusals, inventoryRefusal{Plugin: plugin, Reasons: reasons})
+	}
+	if manager != "" {
+		d.userManager = manager
+	}
+}
+
+// reportInventory moves those notes to the report and logs one line for each
+// kind. The cycle's time is in the line so that the log throttle does not fold
+// a refusal that stands for hours.
+func (d *daemon) reportInventory(report *cycleReport) {
+	report.InventoryRefusals, report.UserManager = d.refusals, d.userManager
+	d.refusals, d.userManager = nil, ""
+	if report.UserManager != "" {
+		d.logger.Info("unreadable user manager passed on proof",
+			"cycle", report.Timestamp, "proof", report.UserManager)
+	}
+	if len(report.InventoryRefusals) == 0 {
+		return
+	}
+	var names, reasons []string
+	for _, r := range report.InventoryRefusals {
+		names = append(names, r.Plugin)
+		reasons = append(reasons, r.Plugin+": "+strings.Join(r.Reasons, "; "))
+	}
+	d.logger.Warn("cleanup cycle refused removals: a process inventory was incomplete",
+		"cycle", report.Timestamp,
+		"plugins", strings.Join(names, ","),
+		"reasons", strings.Join(reasons, " | "))
 }
 
 // anyPluginRan reports whether any plugin, ladder or level-independent, ran.

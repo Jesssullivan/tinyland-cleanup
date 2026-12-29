@@ -4,6 +4,7 @@ package plugins
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -36,7 +37,7 @@ func nixBootTime() (time.Time, error) {
 
 // nixOwnProcs lists /proc entries owned by the daemon user.
 func nixOwnProcs() ([]string, error) {
-	entries, err := os.ReadDir("/proc")
+	entries, err := os.ReadDir(tempProcRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -46,7 +47,7 @@ func nixOwnProcs() ([]string, error) {
 		if _, err := strconv.Atoi(e.Name()); err != nil {
 			continue
 		}
-		dir := filepath.Join("/proc", e.Name())
+		dir := filepath.Join(tempProcRoot, e.Name())
 		info, err := os.Stat(dir)
 		if err != nil {
 			continue // exited
@@ -125,26 +126,32 @@ func nixSessionStartTimes(comms []string) ([]time.Time, error) {
 // nixLiveCwds returns the working directories of the daemon user's live
 // processes. A process whose cwd cannot be read fails the inspection unless
 // its command is in okComms (non-dumpable helpers such as the tailscaled SSH
-// incubator, as dev_artifacts.temp_uninspectable_ok_comms).
+// incubator, as dev_artifacts.temp_uninspectable_ok_comms) or the system
+// manager's record proves it is the user manager or its helper.
 func nixLiveCwds(okComms []string) ([]string, error) {
 	ok := procCommSet(okComms)
 	dirs, err := nixOwnProcs()
 	if err != nil {
 		return nil, err
 	}
+	manager := newProcUserManager(context.Background(), tempProcRoot, os.Getuid())
 	var cwds []string
 	for _, dir := range dirs {
-		cwd, err := os.Readlink(filepath.Join(dir, "cwd"))
+		cwd, err := tempProcReadlink(filepath.Join(dir, "cwd"))
 		if err != nil {
 			if _, statErr := os.Stat(dir); statErr != nil {
 				continue // exited
 			}
-			if comm, state := procCommState(dir); ok[comm] || state == "Z" {
+			pid, _ := strconv.Atoi(filepath.Base(dir))
+			if comm, state := procCommState(dir); manager.passes(pid, dir) || ok[comm] || state == "Z" {
 				continue
 			}
-			return nil, errors.New("cannot read the cwd of " + dir)
+			return nil, errors.New("cannot read the cwd of " + dir + manager.doubt(pid))
 		}
 		cwds = append(cwds, filepath.Clean(strings.TrimSuffix(cwd, " (deleted)")))
+	}
+	if why := manager.settle(); why != "" {
+		return nil, errors.New(why)
 	}
 	return cwds, nil
 }
