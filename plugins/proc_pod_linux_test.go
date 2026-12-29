@@ -36,11 +36,7 @@ func newPodFixture(t *testing.T) *podFixture {
 			t.Fatal(err)
 		}
 	}
-	var st syscall.Stat_t
-	if err := syscall.Stat(f.tree, &st); err != nil {
-		t.Fatal(err)
-	}
-	f.dev = fmt.Sprintf("%d:%d", bbDevMajor(st.Dev), bbDevMinor(st.Dev))
+	f.dev = fixtureDevice(t, f.tree)
 	host := "20 1 " + f.dev + " / / rw shared:1 - xfs /dev/disk rw\n21 20 0:24 / /proc rw - proc proc rw\n"
 	f.write("self/mountinfo", host)
 	f.write("1/mountinfo", host)
@@ -53,6 +49,16 @@ func newPodFixture(t *testing.T) *podFixture {
 	f.mounts()
 	denyProcReads(t, []string{f.dir}, []string{f.dir})
 	return f
+}
+
+// fixtureDevice is the device of path as a mount table spells it.
+func fixtureDevice(t *testing.T, path string) string {
+	t.Helper()
+	var st syscall.Stat_t
+	if err := syscall.Stat(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	return fmt.Sprintf("%d:%d", bbDevMajor(st.Dev), bbDevMinor(st.Dev))
 }
 
 func (f *podFixture) write(name, body string) {

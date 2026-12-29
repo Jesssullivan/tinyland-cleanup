@@ -187,6 +187,12 @@ func TestUnreadableMountTableIsIncomplete(t *testing.T) {
 	if _, err := temporaryRootActivityFromProc(context.Background(), f.proc, []string{f.tree}, "/home/x", nil, nil); err == nil {
 		t.Fatal("the temp lane passed it")
 	}
+	previous := tempProcRoot
+	tempProcRoot = f.proc
+	t.Cleanup(func() { tempProcRoot = previous })
+	if _, err := nixLiveCwds(context.Background(), nil, []string{f.tree}); err == nil || !strings.Contains(err.Error(), "cannot read the mount table of pid 6161") {
+		t.Fatalf("GC-root lane: %v", err)
+	}
 }
 
 // The same with the kernel's own /proc: a process with a folder mounted

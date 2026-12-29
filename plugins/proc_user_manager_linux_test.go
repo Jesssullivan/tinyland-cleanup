@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -128,6 +130,22 @@ func (f *managerFixture) start(pid int, comm string, ticks int) {
 	f.write(strconv.Itoa(pid)+"/stat", fmt.Sprintf("%d (%s) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 %d 0 0\n", pid, comm, ticks))
 }
 
+// onDisk adds this host's one disk, which has root on it, to the mount table and
+// shows root again at each of points.
+func (f *managerFixture) onDisk(root string, points ...string) {
+	f.t.Helper()
+	raw, err := os.ReadFile(filepath.Join(f.tree.dir, "self", "mountinfo"))
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	disk := &podFixture{dev: fixtureDevice(f.t, root)}
+	table := string(raw) + disk.disk("20", "/", "/")
+	for i, point := range points {
+		table += disk.disk(strconv.Itoa(30+i), root, point)
+	}
+	f.write("self/mountinfo", table)
+}
+
 func (f *managerFixture) scan(ctx context.Context, opts bbActivityOptions) *bbActivity {
 	return bbScanProc(ctx, f.tree.dir, -1, f.uid, opts)
 }
@@ -191,6 +209,15 @@ func TestUserManagerLiesRefuse(t *testing.T) {
 		"a helper with children": {
 			func(f *managerFixture) { f.write("2870/task/2870/children", "6000 ") },
 			[]string{"pid 2870 ((sd-pam))", "it has children"}, nil},
+		"a helper with a child of its second thread": {
+			func(f *managerFixture) { f.write("2870/task/2871/children", "6000 ") },
+			[]string{"pid 2870 ((sd-pam))", "it has children"}, nil},
+		"a helper whose main process is gone": {
+			func(f *managerFixture) {
+				if err := os.RemoveAll(filepath.Join(f.tree.dir, "2804")); err != nil {
+					f.t.Fatal(err)
+				}
+			}, []string{"pid 2870 ((sd-pam))", "the main process, pid 2804: its status is unreadable"}, nil},
 		"a helper whose children are unreadable": {
 			func(f *managerFixture) {
 				if err := os.RemoveAll(filepath.Join(f.tree.dir, "2870", "task")); err != nil {
@@ -222,6 +249,16 @@ func TestUserManagerLiesRefuse(t *testing.T) {
 				addStatusProc(f.tree, 2804, 1, "systemd", f.uid, f.uid, f.uid+1, f.uid)
 				f.start(2804, "systemd", 2496)
 			}, []string{"pid 2804 (systemd)", "its uids are"}, nil},
+		"the main process has another name by the proof": {
+			func(f *managerFixture) {
+				addStatusProc(f.tree, 2804, 1, "sleeper", f.uid)
+				f.start(2804, "systemd", 2496)
+			}, []string{"pid 2804 (systemd)", `its name is "sleeper", not "systemd"`}, nil},
+		"the helper has another name by the proof": {
+			func(f *managerFixture) {
+				addStatusProc(f.tree, 2870, 2804, "sleeper", f.uid)
+				f.start(2870, "(sd-pam)", 2501)
+			}, []string{"pid 2870 ((sd-pam))", `its name is "sleeper", not "(sd-pam)"`}, nil},
 		"the main process left init.scope": {
 			func(f *managerFixture) { f.write("2804/cgroup", "0::"+f.record.cgroup+"/app.slice/x.service\n") },
 			[]string{"pid 2804 (systemd)", "control group"}, nil},
@@ -377,6 +414,15 @@ func TestNameListsNeverPassTheManagersNames(t *testing.T) {
 		return func(f *managerFixture) { f.tree.mountedAs(options) }
 	}
 	me, other := os.Geteuid(), os.Geteuid()+7
+	// session makes pid 5000 a child of tailscaled with another name or other uids
+	// in its status file than the stat file gives it.
+	session := func(comm string, uids ...int) func(f *managerFixture) {
+		return func(f *managerFixture) {
+			below(fixtureTailscaledPID)(f)
+			addStatusProc(f.tree, 5000, fixtureTailscaledPID, comm, uids...)
+			f.start(5000, "tailscaled", 9000)
+		}
+	}
 	for name, tc := range map[string]struct {
 		comm   string // of pid 5000, "" for no such process
 		ppid   int
@@ -416,6 +462,27 @@ func TestNameListsNeverPassTheManagersNames(t *testing.T) {
 				f.t.Fatal(err)
 			}
 		}, "pid 5000 (tailscaled)|its parent, pid 2400 (tailscaled), has uids"},
+		"a root parent of another name": {"tailscaled", 2400, 9000, func(f *managerFixture) {
+			below(fixtureTailscaledPID)(f)
+			addStatusProc(f.tree, 2400, fixtureTailscaledPID, "sudo", 0)
+		}, "pid 5000 (tailscaled)|its parent, pid 2400 (sudo), has uids"},
+		"a tailscaled that is no child of pid 1": {"tailscaled", fixtureTailscaledPID, 9000, func(f *managerFixture) {
+			below(fixtureTailscaledPID)(f)
+			addStatusProc(f.tree, fixtureTailscaledPID, 2400, "tailscaled", 0)
+		}, "pid 5000 (tailscaled)|pid 2319, is no child of pid 1"},
+		"tailscaled's process with a uid of root left":  {"tailscaled", fixtureTailscaledPID, 9000, session("tailscaled", me, me, 0, me), "pid 5000 (tailscaled)|its uids are"},
+		"tailscaled's process has another name by then": {"tailscaled", fixtureTailscaledPID, 9000, session("sleeper", me), "pid 5000 (tailscaled)|its name is \"sleeper\""},
+		"tailscaled's process is another one after the scan": {"tailscaled", fixtureTailscaledPID, 9000, func(f *managerFixture) {
+			below(fixtureTailscaledPID)(f)
+			previous, n := askTailscaledPID, 0
+			f.t.Cleanup(func() { askTailscaledPID = previous })
+			askTailscaledPID = func(context.Context) (int, error) {
+				if n++; n == 2 {
+					f.start(5000, "tailscaled", 9001)
+				}
+				return fixtureTailscaledPID, nil
+			}
+		}, "pid 5000 passed as a process of tailscaled.service|its start time changed"},
 		"no answer for tailscaled":            {"tailscaled", fixtureTailscaledPID, 9000, tailscaledSays(0, errors.New("no unit")), "pid 5000 (tailscaled)|no unit"},
 		"tailscaled restarts during the scan": {"tailscaled", fixtureTailscaledPID, 9000, tailscaledSays(2320, nil), "pid 5000 passed as a process of tailscaled.service|tailscaled.service changed"},
 		"no second answer for tailscaled":     {"tailscaled", fixtureTailscaledPID, 9000, tailscaledSays(0, errSecond), "pid 5000 passed as a process of tailscaled.service|no second answer"},
@@ -428,6 +495,17 @@ func TestNameListsNeverPassTheManagersNames(t *testing.T) {
 			f.hidden(5000, 3336, "passwd", "/app.slice/x.service", 9000)
 			f.write("5000/status", "Name:\tpasswd\n")
 		}, "pid 5000|its status names no owner"},
+		// A folder opens and refuses the read, for root as well.
+		"a process whose status cannot be read": {"", 0, 0, func(f *managerFixture) {
+			f.hidden(5000, 3336, "passwd", "/app.slice/x.service", 9000)
+			status := filepath.Join(f.tree.dir, "5000", "status")
+			if err := os.Remove(status); err != nil {
+				f.t.Fatal(err)
+			}
+			if err := os.Mkdir(status, 0o755); err != nil {
+				f.t.Fatal(err)
+			}
+		}, "pid 5000|is a directory"},
 
 		"hidepid=off":        {"", 0, 0, mounted("rw,gid=5,hidepid=off"), ""},
 		"hidepid=noaccess":   {"", 0, 0, mounted("rw,hidepid=noaccess"), "hides processes (hidepid=noaccess)"},
@@ -749,6 +827,16 @@ func TestUserManagersBoundSocketHoldsItsTree(t *testing.T) {
 	if err != nil || roots[filepath.Join(root, "used")] == "" || roots[filepath.Join(root, "idle")] != "" {
 		t.Fatalf("temp lane: %v %v", roots, err)
 	}
+	// The same through a second mount of the root on this host.
+	f.onDisk(root, "/mnt/again")
+	f.write("net/unix", "Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 10000 1 1 99 /mnt/again/used/s.sock\n")
+	if a = f.scan(context.Background(), bbActivityOptions{Within: []string{root}}); a.complete() != "" || len(a.blockers(filepath.Join(root, "used"))) == 0 {
+		t.Fatalf("second mount: refusal %q, held %v", a.complete(), a.held)
+	}
+	roots, err = temporaryRootActivityFromProc(context.Background(), f.tree.dir, []string{root}, t.TempDir(), nil, nil)
+	if err != nil || roots[filepath.Join(root, "used")] == "" || roots[filepath.Join(root, "idle")] != "" {
+		t.Fatalf("temp lane, second mount: %v %v", roots, err)
+	}
 }
 
 func TestUserManagerPassesTheNixCwdRead(t *testing.T) {
@@ -765,6 +853,58 @@ func TestUserManagerPassesTheNixCwdRead(t *testing.T) {
 	}
 }
 
+// The GC-root lane asks once for each root. A pass that could not read a process
+// keeps every agent tree, also when that process is gone by the next root.
+func TestAFailedNixCwdReadLastsForThePass(t *testing.T) {
+	f := newManagerFixture(t)
+	previous := tempProcRoot
+	tempProcRoot = f.tree.dir
+	t.Cleanup(func() { tempProcRoot = previous })
+	f.hidden(5000, 2804, "sleeper", managerScope, 9000)
+	pass := func() nixGCRootReaper {
+		return (&NixPlugin{}).gcRootReaper(context.Background(), config.DefaultConfig())
+	}
+	reaper := pass()
+	for look := 1; look <= 2; look++ {
+		if _, err := reaper.liveCwds(); err == nil || !strings.Contains(err.Error(), "pid 5000 (sleeper)") {
+			t.Fatalf("look %d: %v", look, err)
+		}
+		if err := os.RemoveAll(filepath.Join(f.tree.dir, "5000")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := pass().liveCwds(); err != nil {
+		t.Fatalf("the next pass: %v", err)
+	}
+}
+
+// What tailscaled's process of a session may have bound shows in the kernel's
+// table only, also where no user manager runs.
+func TestTailscaledsBoundSocketHoldsItsTree(t *testing.T) {
+	f := newManagerFixture(t)
+	for _, pid := range []string{"2804", "2870"} {
+		if err := os.RemoveAll(filepath.Join(f.tree.dir, pid)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.denied = append(f.denied, f.tree.addTailscaled(5000, f.uid, ""))
+	denyProcReads(t, f.denied, f.denied)
+	root := resolvedOrSelf(t.TempDir())
+	used := filepath.Join(root, "used")
+	if err := os.Mkdir(used, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	f.write("net/unix", "Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 10000 1 1 99 "+used+"/s.sock\n")
+	a := f.scan(context.Background(), bbActivityOptions{Within: []string{root}, OKComms: managerNames})
+	if a.complete() != "" || len(a.blockers(used)) == 0 {
+		t.Fatalf("refusal %q, held %v", a.complete(), a.held)
+	}
+	roots, err := temporaryRootActivityFromProc(context.Background(), f.tree.dir, []string{root}, t.TempDir(), managerNames, nil)
+	if err != nil || roots[used] == "" {
+		t.Fatalf("temp lane: %v %v", roots, err)
+	}
+}
+
 // A look at the processes that arrived repeats the start-time comparison.
 func TestUserManagerIsCheckedAgainBeforeARemoval(t *testing.T) {
 	f := newManagerFixture(t)
@@ -775,6 +915,76 @@ func TestUserManagerIsCheckedAgainBeforeARemoval(t *testing.T) {
 	f.start(2804, "systemd", 2495)
 	if why := a.arrived(context.Background(), "/none"); !strings.Contains(why, "its start time changed") {
 		t.Fatalf("arrived = %q", why)
+	}
+}
+
+// A user who logs in after the inventory brings a manager the inventory did not
+// see. It gets the whole proof: the question before and after, and the sockets.
+func TestUserManagerThatArrivesBeforeARemovalIsProven(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(f *managerFixture)
+		want   string
+		asked  int
+	}{
+		"proven": {func(*managerFixture) {}, "", 2},
+		"the record changes during the look": {func(f *managerFixture) {
+			f.onAsk = func(n int) {
+				if n == 2 {
+					f.record.handoff++
+				}
+			}
+		}, "the system manager's record changed", 2},
+		"no socket table": {func(f *managerFixture) {
+			if err := os.Remove(filepath.Join(f.tree.dir, "net", "unix")); err != nil {
+				f.t.Fatal(err)
+			}
+		}, "unix socket table unreadable", 2},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newManagerFixture(t)
+			away := t.TempDir()
+			for _, pid := range []string{"2804", "2870"} {
+				if err := os.Rename(filepath.Join(f.tree.dir, pid), filepath.Join(away, pid)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a := f.scan(context.Background(), bbActivityOptions{})
+			if why := a.complete(); why != "" || f.asked != 0 {
+				t.Fatalf("asked %d, refusal %q", f.asked, why)
+			}
+			for _, pid := range []string{"2804", "2870"} {
+				if err := os.Rename(filepath.Join(away, pid), filepath.Join(f.tree.dir, pid)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tc.change(f)
+			why := a.arrived(context.Background(), "/none")
+			if (why == "") != (tc.want == "") || !strings.Contains(why, tc.want) || f.asked != tc.asked {
+				t.Fatalf("asked %d, arrived = %q, want %q", f.asked, why, tc.want)
+			}
+		})
+	}
+}
+
+// The proof says who the manager is. What its mount namespace shows of the
+// trees is a second question, and no answer to it refuses.
+func TestProvenManagersMountTableMustBeReadable(t *testing.T) {
+	f := newManagerFixture(t)
+	root := resolvedOrSelf(t.TempDir())
+	f.onDisk(root)
+	opts := bbActivityOptions{Within: []string{root}}
+	if why := f.scan(context.Background(), opts).complete(); why != "" {
+		t.Fatal(why)
+	}
+	// A folder opens and refuses the read, for root as well.
+	if err := os.Mkdir(filepath.Join(f.tree.dir, "2804", "mountinfo"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if why := f.scan(context.Background(), opts).complete(); !strings.Contains(why, "pid 2804 mount table unreadable") {
+		t.Fatalf("refusal %q", why)
+	}
+	if _, err := temporaryRootActivityFromProc(context.Background(), f.tree.dir, []string{root}, t.TempDir(), nil, nil); err == nil || !strings.Contains(err.Error(), "pid 2804") {
+		t.Fatalf("temp lane: %v", err)
 	}
 }
 
@@ -830,8 +1040,8 @@ func TestBazelBasesReapsPastTheProvenUserManagerOnly(t *testing.T) {
 	}
 }
 
-func TestParseUserManagerRecord(t *testing.T) {
-	const good = `MainPID=2804
+// goodUserManagerAnswer is what systemctl prints on honey.
+const goodUserManagerAnswer = `MainPID=2804
 NotifyAccess=main
 UID=1000
 ActiveState=active
@@ -840,6 +1050,9 @@ ExecStart={ path=/usr/lib/systemd/systemd ; argv[]=/usr/lib/systemd/systemd --us
 ExecMainStartTimestampMonotonic=24965106
 ExecMainHandoffTimestampMonotonic=25010977
 `
+
+func TestParseUserManagerRecord(t *testing.T) {
+	const good = goodUserManagerAnswer
 	rec, program, err := parseUserManagerRecord(good, 1000)
 	if err != nil || program != "/usr/lib/systemd/systemd" || rec.mainPID != 2804 || rec.started != 24965106 || rec.handoff != 25010977 {
 		t.Fatalf("%+v %q %v", rec, program, err)
@@ -880,6 +1093,241 @@ func TestOnlyRootOwnedProgramsAnswer(t *testing.T) {
 		if err := procRootOwnedProgram(path); err == nil {
 			t.Errorf("accepted %s", path)
 		}
+	}
+}
+
+// fakePart is one part of a program's path as procLstat shows it.
+type fakePart struct {
+	os.FileInfo
+	uid  uint32
+	mode os.FileMode
+}
+
+func (p fakePart) Mode() os.FileMode { return p.mode }
+func (p fakePart) IsDir() bool       { return p.mode.IsDir() }
+func (p fakePart) Sys() any          { return &syscall.Stat_t{Uid: p.uid} }
+
+// setProgramParts makes every path one that only root can change, but for bad.
+func setProgramParts(t *testing.T, programs []string, bad map[string]fakePart) {
+	previous := procLstat
+	t.Cleanup(func() { procLstat = previous })
+	procLstat = func(path string) (os.FileInfo, error) {
+		if part, ok := bad[path]; ok {
+			return part, nil
+		}
+		if slices.Contains(programs, path) {
+			return fakePart{mode: 0o755}, nil
+		}
+		return fakePart{mode: os.ModeDir | 0o755}, nil
+	}
+}
+
+// Who can write the program, or a folder on the way to it, can answer for the
+// system manager.
+func TestOnlyRootMayChangeTheProgramOrItsFolders(t *testing.T) {
+	const program = "/usr/lib/systemd/systemd"
+	for name, tc := range map[string]struct {
+		path string // "" accepts
+		part fakePart
+	}{
+		"root's own":                   {},
+		"a program of the user":        {program, fakePart{uid: 1000, mode: 0o755}},
+		"a program its group writes":   {program, fakePart{mode: 0o775}},
+		"a program others write":       {program, fakePart{mode: 0o757}},
+		"a link":                       {program, fakePart{mode: os.ModeSymlink | 0o755}},
+		"a folder for a program":       {program, fakePart{mode: os.ModeDir | 0o755}},
+		"the folder is the user's":     {"/usr/lib/systemd", fakePart{uid: 1000, mode: os.ModeDir | 0o755}},
+		"a group writes the folder":    {"/usr/lib/systemd", fakePart{mode: os.ModeDir | 0o775}},
+		"others write a parent folder": {"/usr", fakePart{mode: os.ModeDir | os.ModeSticky | 0o777}},
+		"a parent folder is a link":    {"/usr/lib", fakePart{mode: os.ModeSymlink | 0o755}},
+		"others write the top folder":  {"/", fakePart{mode: os.ModeDir | 0o777}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			setProgramParts(t, []string{program}, map[string]fakePart{tc.path: tc.part})
+			err := procRootOwnedProgram(program)
+			if (err == nil) != (tc.path == "") || err != nil && !strings.HasPrefix(err.Error(), tc.path+" ") {
+				t.Fatalf("%v, want one that names %q", err, tc.path)
+			}
+		})
+	}
+}
+
+// Both questions go to a systemctl that only root can change, and the manager
+// that the answer names is held to the same rule.
+func TestEachQuestionChecksItsPrograms(t *testing.T) {
+	const manager = "/usr/lib/systemd/systemd"
+	run := runSystemctl
+	t.Cleanup(func() { runSystemctl = run })
+	asked := 0
+	runSystemctl = func(_ context.Context, unit, _ string) ([]byte, error) {
+		asked++
+		if unit == "tailscaled.service" {
+			return []byte("MainPID=2319\n"), nil
+		}
+		return []byte(goodUserManagerAnswer), nil
+	}
+	for bad, want := range map[string]struct {
+		asked               int
+		manager, tailscaled bool // is answered
+	}{"": {2, true, true}, systemctlPath: {0, false, false}, manager: {2, false, true}} {
+		asked = 0
+		setProgramParts(t, []string{systemctlPath, manager}, map[string]fakePart{bad: {mode: 0o777}})
+		rec, err := askSystemManager(context.Background(), 1000)
+		if (err == nil) != want.manager || (rec.mainPID == 2804) != want.manager {
+			t.Errorf("%q can be changed: the manager is %+v %v", bad, rec, err)
+		}
+		pid, err := askTailscaled(context.Background())
+		if (err == nil) != want.tailscaled || (pid == 2319) != want.tailscaled {
+			t.Errorf("%q can be changed: tailscaled is %d %v", bad, pid, err)
+		}
+		if asked != want.asked {
+			t.Errorf("%q can be changed: asked %d times, want %d", bad, asked, want.asked)
+		}
+	}
+	setProgramParts(t, []string{systemctlPath}, nil)
+	for _, answer := range []string{"", "MainPID=0\n", "MainPID=1\n", "MainPID=x\n", "2319\n", "MainPID=2319\nMainPID=5\n"} {
+		runSystemctl = func(context.Context, string, string) ([]byte, error) { return []byte(answer), nil }
+		if pid, err := askTailscaled(context.Background()); err == nil {
+			t.Errorf("answer %q: main process %d", answer, pid)
+		}
+	}
+}
+
+// startPrivileged starts a program of this host that takes other rights than its
+// caller when it starts, with its working directory in dir. The program cannot
+// go on: its output is a full pipe and its input never comes. It returns the
+// process, or nil where the kernel does not refuse its links.
+func startPrivileged(t *testing.T, program, dir string) *exec.Cmd {
+	t.Helper()
+	in, inEnd, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outEnd, out, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// One page of room would let a short usage text through. Every call of
+	// out.Fd makes the pipe block again.
+	fd := int(out.Fd())
+	if err := unix.SetNonblock(fd, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, size := range []int{4096, 1} {
+		for err = nil; err == nil; {
+			_, err = unix.Write(fd, make([]byte, size))
+		}
+	}
+	if err := unix.SetNonblock(fd, false); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command(program)
+	cmd.Dir, cmd.Stdin, cmd.Stdout, cmd.Stderr = dir, in, out, out
+	t.Cleanup(func() {
+		for _, f := range []*os.File{in, inEnd, outEnd, out} {
+			f.Close()
+		}
+	})
+	if err := cmd.Start(); err != nil {
+		return nil
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+	proc := fmt.Sprintf("/proc/%d", cmd.Process.Pid)
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		_, state := procCommState(proc)
+		if state == "Z" || state == "" {
+			return nil
+		}
+		if _, err := os.Readlink(proc + "/cwd"); state == "S" && errors.Is(err, os.ErrPermission) {
+			return cmd
+		}
+	}
+	return nil
+}
+
+// privilegedPrograms are the programs of this host that get rights from their
+// file: by capabilities, which leave all four uids alone, or by the setuid bit.
+// Without arguments each of these only prints how to use it.
+func privilegedPrograms() (capable, setuid []string) {
+	for _, name := range []string{"newuidmap", "newgidmap", "mtr-packet", "arping", "clockdiff", "fusermount3", "fusermount", "umount"} {
+		for _, dir := range []string{"/usr/bin", "/usr/sbin"} {
+			path := filepath.Join(dir, name)
+			info, err := os.Lstat(path)
+			if err != nil || !info.Mode().IsRegular() {
+				continue
+			}
+			if n, err := unix.Lgetxattr(path, "security.capability", nil); err == nil && n > 0 {
+				capable = append(capable, path)
+			}
+			if st, ok := info.Sys().(*syscall.Stat_t); ok && info.Mode()&os.ModeSetuid != 0 && st.Uid == 0 {
+				setuid = append(setuid, path)
+			}
+		}
+	}
+	return capable, setuid
+}
+
+// The kernel refuses the links of a program with file capabilities, as it does
+// for a setuid one, but its uids are all this user's. Each lane looks at a real
+// one through a /proc that shows it beside the proven manager.
+func TestLiveProgramWithRightsFromItsFileRefuses(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root reads every process")
+	}
+	capable, setuid := privilegedPrograms()
+	for kind, programs := range map[string][]string{"file capabilities": capable, "setuid": setuid} {
+		t.Run(kind, func(t *testing.T) {
+			dir := resolvedOrSelf(t.TempDir())
+			var cmd *exec.Cmd
+			for _, program := range programs {
+				if cmd = startPrivileged(t, program, dir); cmd != nil {
+					break
+				}
+			}
+			if cmd == nil {
+				t.Skipf("none of %d programs waits here with refused links", len(programs))
+			}
+			pid := cmd.Process.Pid
+			st, _ := procReadStatus(fmt.Sprintf("/proc/%d", pid))
+			t.Logf("%s, pid %d, uids %v", cmd.Path, pid, st.uids)
+			if kind == "file capabilities" && !st.allUIDs(os.Getuid()) {
+				t.Fatalf("%s has uids %v", cmd.Path, st.uids)
+			}
+			show := func(f *managerFixture) {
+				if err := os.Symlink(fmt.Sprintf("/proc/%d", pid), filepath.Join(f.tree.dir, strconv.Itoa(pid))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for lane, refuses := range managerLanes() {
+				t.Run(lane, func(t *testing.T) {
+					f := newManagerFixture(t)
+					show(f)
+					if why := refuses(context.Background(), f); !strings.Contains(why, fmt.Sprintf("pid %d (%s)", pid, st.name)) {
+						t.Fatalf("refusal %q", why)
+					}
+				})
+			}
+			t.Run("session start times", func(t *testing.T) {
+				f := newManagerFixture(t)
+				show(f)
+				previous := tempProcRoot
+				tempProcRoot = f.tree.dir
+				t.Cleanup(func() { tempProcRoot = previous })
+				if got, err := nixSessionStartTimes([]string{st.name}); err != nil || len(got) != 1 {
+					t.Fatalf("%v %v, want the one process", got, err)
+				}
+			})
+			t.Run("a base it works in", func(t *testing.T) {
+				f, b := newManagerFixture(t), newBBFixture(t)
+				show(f)
+				useFixtureProc(b, f.tree, f.uid)
+				base := filepath.Join(b.root, "a", "out")
+				bbMakeBase(t, base, 4096, 30*time.Hour)
+				if cycle := b.run(); !bbExists(base) || !strings.Contains(cycle.Refusal, fmt.Sprintf("pid %d (%s)", pid, st.name)) {
+					t.Fatalf("base kept %t, refusal %q", bbExists(base), cycle.Refusal)
+				}
+			})
+		})
 	}
 }
 

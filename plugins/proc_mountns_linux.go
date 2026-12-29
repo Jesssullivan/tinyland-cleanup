@@ -5,6 +5,7 @@ package plugins
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -183,7 +184,7 @@ func procFirstMountID(path string) (string, error) {
 	defer f.Close()
 	buf := make([]byte, 512)
 	k, err := f.Read(buf)
-	if k == 0 {
+	if k == 0 && (err == nil || errors.Is(err, io.EOF) || procNoNamespace(err)) {
 		return "", nil // no mount below its root, or it exited since
 	}
 	if err != nil {

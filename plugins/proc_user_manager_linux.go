@@ -194,6 +194,10 @@ func parseUserManagerRecord(out string, uid int) (userManagerRecord, string, err
 	return rec, program, nil
 }
 
+// procLstat reads the owner and mode of one part of a program's path. Tests
+// replace it, because only root can make a file that root owns.
+var procLstat = os.Lstat
+
 // procRootOwnedProgram returns why someone other than root could have changed
 // the program at path, or nil. No part of the path may be a link.
 func procRootOwnedProgram(path string) error {
@@ -201,7 +205,7 @@ func procRootOwnedProgram(path string) error {
 		return fmt.Errorf("%s is no absolute path", path)
 	}
 	for p := path; ; p = filepath.Dir(p) {
-		info, err := os.Lstat(p)
+		info, err := procLstat(p)
 		if err != nil {
 			return err
 		}

@@ -45,6 +45,10 @@ All notable changes to this project will be documented in this file.
 - **A second mount of a root on the host itself is translated (TIN-7495).** A
   process that used the root through the other mount held nothing.
 
+- **A mount table that opens and then fails a read refuses (TIN-7495).** It
+  counted as a process with no mounts, so a folder that a container had mounted
+  could look idle.
+
 - **A `bazel_bases` dry run and report say when the process inventory was
   incomplete (TIN-7495).** They listed bases as `delete_output_base` in a state
   in which an apply cycle refuses and removes nothing. They now keep each base
