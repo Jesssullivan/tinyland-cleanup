@@ -1,12 +1,35 @@
 package plugins
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
+
+// The names of the systemd user manager and its helper. Lists also spell the
+// helper sd-pam, which no process of systemd is called.
+const (
+	procUserManagerName  = "systemd"
+	procUserHelperName   = "(sd-pam)"
+	procUserHelperListed = "sd-pam"
+)
+
+// procUserManagerNames are the names that pass a process on proof only.
+var procUserManagerNames = map[string]bool{procUserManagerName: true, procUserHelperName: true, procUserHelperListed: true}
+
+// procTailscaledName is the name of tailscaled's SSH process of a session. A
+// list entry with it counts only for a process tailscaled started
+// (procUserManager.lists).
+const procTailscaledName = "tailscaled"
+
+// procStatFile reads a stat file. Tests replace it to change a name between two
+// reads.
+var procStatFile = os.ReadFile
 
 // procCommState reads the command name and state letter from <dir>/stat
 // (dir is /proc/<pid> or a fixture). The command name is the text between
@@ -14,7 +37,7 @@ import (
 // unreadable or malformed stat returns empty strings, which no
 // uninspectable-ok list matches.
 func procCommState(dir string) (comm, state string) {
-	raw, err := os.ReadFile(filepath.Join(dir, "stat"))
+	raw, err := procStatFile(filepath.Join(dir, "stat"))
 	if err != nil {
 		return "", ""
 	}
@@ -29,7 +52,18 @@ func procCommState(dir string) (comm, state string) {
 	return s[open+1 : close], state
 }
 
-// procCommSet indexes an uninspectable-ok comm list for lookup.
+// procOKComms indexes an uninspectable-ok comm list for lookup. The names of the
+// user manager and its helper are left out, whatever the list says: any process
+// can take them, so only procUserManager passes such a process (TIN-7495).
+func procOKComms(comms []string) map[string]bool {
+	set := procCommSet(comms)
+	for name := range procUserManagerNames {
+		delete(set, name)
+	}
+	return set
+}
+
+// procCommSet indexes a list of names for lookup.
 func procCommSet(comms []string) map[string]bool {
 	set := make(map[string]bool, len(comms))
 	for _, c := range comms {
@@ -60,6 +94,46 @@ func (s procStatus) allUIDs(uid int) bool {
 		}
 	}
 	return true
+}
+
+// procOurs reports whether the process in dir is one of uid by its real,
+// effective or saved uid. A setuid program that this user started keeps the real
+// one, and the owner of /proc/<pid> is the effective one only. passwd with its
+// cwd in a tree was no process of ours for that reason (TIN-7495). A process that
+// is gone is not ours. An error means its owner is not known.
+func procOurs(dir string, uid int) (bool, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "status"))
+	if procGone(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		value, ok := strings.CutPrefix(line, "Uid:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(value)
+		if len(fields) < 3 {
+			break
+		}
+		ours := false
+		for _, field := range fields[:3] {
+			n, err := strconv.Atoi(field)
+			if err != nil {
+				return false, fmt.Errorf("its status has uid %q", field)
+			}
+			ours = ours || n == uid
+		}
+		return ours, nil
+	}
+	return false, errors.New("its status names no owner")
+}
+
+// procGone reports an error the kernel gives for a process that has exited.
+func procGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 // procReadStatus reads <dir>/status. The kernel escapes newlines in Name, so a

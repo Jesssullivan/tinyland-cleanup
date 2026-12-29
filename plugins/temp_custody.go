@@ -175,11 +175,13 @@ var (
 // temporaryRootActivityFromProc maps temp roots to the same-user process that
 // holds them through its cwd or an open file. A same-user process whose cwd or
 // open files cannot be read makes the inventory incomplete (the error), which
-// protects every temp root, with four exceptions that leave it complete: a
+// protects every temp root. A process is of this user by its real, effective or
+// saved uid (procOurs). Four exceptions leave the inventory complete: a
 // zombie (state Z), which holds no cwd or files; a process whose comm is in
 // okComms, a reviewed list of non-dumpable helpers that never work inside a
 // temp root (dev_artifacts.temp_uninspectable_ok_comms; the bazel_bases lane
-// has the same rule as uninspectable_ok_comms); and a process whose cgroup is
+// has the same rule as uninspectable_ok_comms), and for tailscaled only below its
+// proven root parent (procUserManager.lists); and a process whose cgroup is
 // a systemd user unit in okUnits (dev_artifacts.temp_uninspectable_ok_units,
 // see procUserUnit), a reviewed list of services that make themselves
 // non-dumpable and hold nothing in a temp root. The daemon cannot see what
@@ -189,8 +191,8 @@ var (
 //
 // A process that could not be read is looked at again a few times before it
 // counts (procRounds). The systemd user manager and its helper pass when the
-// system manager's record proves them (procUserManager). Then a path a unix
-// socket is bound to holds its root too.
+// system manager's record proves them (procUserManager), never on an entry in
+// okComms. Then a path a unix socket is bound to holds its root too.
 //
 // A root is also held by an environment that names it (retentionEnvVars), by a
 // running process with the pid in its nix-develop-<pid>-<n> name, and by an idle
@@ -200,7 +202,7 @@ var (
 // what its processes use there (procNamespaces).
 func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []string, home string, okComms, okUnits []string) (map[string]string, error) {
 	roots := map[string]string{}
-	ok := procCommSet(okComms)
+	ok := procOKComms(okComms)
 	okUnit := procCommSet(okUnits)
 	scanRoots := canonicalTempScanRoots(paths, home)
 	// Many descriptors name the same file; each distinct path is mapped once
@@ -218,32 +220,19 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 	unread, err := procRounds(ctx, proc, func(pid int, process string) string {
 		// A container of any user may have a root mounted.
 		mounts, nsErr := ns.table(pid, process)
-		status, err := os.ReadFile(filepath.Join(process, "status"))
-		if os.IsNotExist(err) {
-			return ""
-		}
+		uid := os.Geteuid()
+		ours, err := procOurs(process, uid)
 		if err != nil {
-			return "process ownership unavailable"
+			return fmt.Sprintf("process ownership unknown: pid %d: %v", pid, err)
 		}
-		uid := -1
-		for _, line := range strings.Split(string(status), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 3 && fields[0] == "Uid:" {
-				uid, err = strconv.Atoi(fields[2])
-				break
-			}
-		}
-		if err != nil || uid < 0 {
-			return "process ownership unknown"
-		}
-		if uid != os.Geteuid() {
+		if !ours {
 			return ""
 		}
 		// uninspectable decides an owned process whose cwd or open files
 		// could not be read: "" leaves the inventory complete.
 		uninspectable := func(what string) string {
 			comm, state := procCommState(process)
-			if state == "Z" || manager.passes(pid, process) || manager.listed(ok, comm, pid, process) {
+			if state == "Z" || manager.lists(ok, pid, comm) || manager.passes(pid, comm) {
 				return ""
 			}
 			unit, known := procUserUnit(process, uid)
@@ -348,7 +337,9 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 			return roots, fmt.Errorf("unix socket table unreadable: %w", err)
 		}
 		for _, path := range boundSocketPaths(string(table)) {
-			hold(path, "unix socket "+path)
+			for _, p := range append(ns.here(path), path) {
+				hold(p, "unix socket "+path)
+			}
 		}
 		if why := manager.settle(); why != "" {
 			return roots, errors.New(why)

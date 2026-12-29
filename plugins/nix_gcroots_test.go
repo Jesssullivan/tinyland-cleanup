@@ -393,7 +393,7 @@ func TestNixStaleGCRootCandidatesListOnlyStaleRootsAndTouchNoUserFile(t *testing
 	cfg.Nix.TempGCRootPaths = []string{tmp}
 	cfg.Nix.TempGCRootStaleAfter = "30d"
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if n := f.plugin(time.Now().Add(8*24*time.Hour)).publishStaleGCRootCandidates(cfg, logger); n != 2 {
+	if n := f.plugin(time.Now().Add(8*24*time.Hour)).publishStaleGCRootCandidates(context.Background(), cfg, logger); n != 2 {
 		t.Fatalf("expected the two stale roots listed, got %d", n)
 	}
 	lines := f.candidates()
@@ -449,7 +449,7 @@ func TestNixStaleGCRootInAgentSessionTreeKeepsEveryFile(t *testing.T) {
 	cfg.Nix.TempGCRootPaths = []string{tmp}
 	cfg.Nix.GCRootCandidatesFile = f.candidatesFile()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	if n := f.plugin(time.Now().Add(30*24*time.Hour)).publishStaleGCRootCandidates(cfg, logger); n != 1 {
+	if n := f.plugin(time.Now().Add(30*24*time.Hour)).publishStaleGCRootCandidates(context.Background(), cfg, logger); n != 1 {
 		t.Fatalf("expected one listed root, got %d", n)
 	}
 	if lines := f.candidates(); len(lines) != 1 || !strings.HasSuffix(lines[0], "\t"+result) {
@@ -475,11 +475,11 @@ func TestNixStaleGCRootCandidatesAreReplacedEachCycle(t *testing.T) {
 	cfg.Nix.TempGCRootPaths = []string{tmp}
 	cfg.Nix.GCRootCandidatesFile = f.candidatesFile()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
-	f.plugin(time.Now().Add(73*time.Hour)).publishStaleGCRootCandidates(cfg, logger)
+	f.plugin(time.Now().Add(73*time.Hour)).publishStaleGCRootCandidates(context.Background(), cfg, logger)
 	if len(f.candidates()) != 1 {
 		t.Fatalf("one candidate expected: %q", f.candidates())
 	}
-	f.plugin(time.Now()).publishStaleGCRootCandidates(cfg, logger)
+	f.plugin(time.Now()).publishStaleGCRootCandidates(context.Background(), cfg, logger)
 	if lines := f.candidates(); len(lines) != 0 {
 		t.Fatalf("a root that is no longer stale leaves the list: %q", lines)
 	}
@@ -493,7 +493,7 @@ func TestNixStaleGCRootWithoutACandidatesFileOnlyReports(t *testing.T) {
 	cfg := config.DefaultConfig()
 	cfg.Nix.ReapStaleGCRoots = true
 	cfg.Nix.TempGCRootPaths = []string{tmp}
-	if got := f.plugin(time.Now().Add(73*time.Hour)).publishStaleGCRootCandidates(cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); got != 0 {
+	if got := f.plugin(time.Now().Add(73*time.Hour)).publishStaleGCRootCandidates(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil))); got != 0 {
 		t.Fatalf("no file means nothing is listed, got %d", got)
 	}
 	if _, err := os.Stat(f.candidatesFile()); !os.IsNotExist(err) {
@@ -592,7 +592,7 @@ func TestNixPlanListsStaleRootsWithoutRemovingThem(t *testing.T) {
 	p.storeDir = f.storeDir
 	p.now = func() time.Time { return time.Now().Add(73 * time.Hour) }
 
-	targets, metadata, warnings := p.planStaleGCRoots(cfg)
+	targets, metadata, warnings := p.planStaleGCRoots(context.Background(), cfg)
 	if len(warnings) != 0 {
 		t.Fatalf("unexpected warnings: %v", warnings)
 	}

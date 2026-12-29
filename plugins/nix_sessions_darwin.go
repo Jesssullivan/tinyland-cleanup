@@ -3,9 +3,11 @@
 package plugins
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -14,15 +16,24 @@ import (
 // nixSessionStartTimes returns the start times of the daemon user's live
 // session processes on Darwin (lab R-C815), so a hook pin is released once no
 // session that started while it was referenced is alive, as on Linux. The
-// process table comes from sysctl kern.proc.uid (the user's own processes,
-// with p_comm and p_starttime) and argv from kern.procargs2, the reader the
+// process table comes from sysctl kern.proc.all (the processes with this real,
+// effective or saved uid, with p_comm and p_starttime) and argv from kern.procargs2, the reader the
 // busy-process check already uses. A process that exits mid-scan is skipped;
 // a live session whose start time reads as zero fails the inspection, which
 // keeps every pin.
 func nixSessionStartTimes(comms []string) ([]time.Time, error) {
 	return nixDarwinSessionStartTimes(comms, func() ([]unix.KinfoProc, error) {
-		return unix.SysctlKinfoProcSlice("kern.proc.uid", os.Getuid())
+		procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
+		return slices.DeleteFunc(procs, func(kp unix.KinfoProc) bool {
+			return !darwinOurs(&kp, uint32(os.Getuid()))
+		}), err
 	}, nixProcessArgv)
+}
+
+// darwinOurs reports whether a process is one of uid by its real, effective or
+// saved uid, as procOurs does on Linux.
+func darwinOurs(kp *unix.KinfoProc, uid uint32) bool {
+	return kp.Eproc.Ucred.Uid == uid || kp.Eproc.Pcred.P_ruid == uid || kp.Eproc.Pcred.P_svuid == uid
 }
 
 func nixDarwinSessionStartTimes(comms []string, list func() ([]unix.KinfoProc, error), readArgv func(int) ([]string, error)) ([]time.Time, error) {
@@ -57,6 +68,6 @@ func nixDarwinSessionStartTimes(comms []string, list func() ([]unix.KinfoProc, e
 
 // nixLiveCwds needs each process's working directory, which Darwin exposes
 // only through libproc. It fails here, which keeps every agent-tree root.
-func nixLiveCwds(okComms []string) ([]string, error) {
+func nixLiveCwds(context.Context, []string, []string) ([]string, error) {
 	return nil, errors.New("working-directory inspection is not implemented on darwin")
 }

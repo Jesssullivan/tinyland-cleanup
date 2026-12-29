@@ -3,6 +3,7 @@
 package plugins
 
 import (
+	"context"
 	"errors"
 	"time"
 )
@@ -13,6 +14,6 @@ func nixSessionStartTimes(comms []string) ([]time.Time, error) {
 	return nil, errors.New("session inspection needs /proc")
 }
 
-func nixLiveCwds(okComms []string) ([]string, error) {
+func nixLiveCwds(context.Context, []string, []string) ([]string, error) {
 	return nil, errors.New("working-directory inspection needs /proc")
 }

@@ -47,7 +47,7 @@ func indexSocketListenerTable(a *bbActivity, text string, within []string) {
 			continue
 		}
 		path := strings.Join(f[7:], " ")
-		a.index(path, "listening unix socket "+path, within)
+		a.indexHere(path, "listening unix socket "+path, within)
 	}
 }
 

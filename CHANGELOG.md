@@ -14,15 +14,41 @@ All notable changes to this project will be documented in this file.
   December 28, 2026. The manager and its `(sd-pam)` helper now pass in every
   lane when the system manager's own record of `user@<uid>.service` proves them.
   A name, a control group or a pid alone proves nothing, and any other
-  unreadable process still refuses. That holds for an entry `systemd`,
-  `(sd-pam)` or `sd-pam` in a name list too: it passes no process that the
-  record rules out. See
+  unreadable process still refuses. See
   [Configuration](docs/configuration.md#user-manager-proof).
+
+- **The names `systemd`, `(sd-pam)` and `sd-pam` pass no process by themselves
+  (TIN-7495).** A name list passed any process that took one of them, in every
+  lane. Where the proof cannot be made, the cycle now refuses and names the pid
+  and the reason: `systemctl` is missing, slow twice or fails, its answer is not
+  accepted, systemd is older than 256 or the host has been suspended since it
+  booted. A laptop that sleeps gets nothing from these lanes until it boots
+  again. Two processes that both fit the one helper refuse too.
+
+- **An entry `tailscaled` passes only a process that tailscaled started
+  (TIN-7495).** Its parents must be root processes up to the main process of
+  `tailscaled.service`.
+
+- **A setuid program of this user counts as this user's process (TIN-7495).**
+  The inventories read the effective uid only, so `passwd` or `fusermount3` with
+  its cwd in a tree was not seen. The real and saved uid count now, on Linux and
+  for pin expiry and session start times on Darwin. **A desktop needs a
+  list entry first:** `fusermount3` of `xdg-document-portal.service` runs as
+  long as the session and refuses reads. Add the unit to the unit list of each
+  enabled lane (`bazel_bases.uninspectable_ok_units`,
+  `dev_artifacts.temp_uninspectable_ok_units`). The Nix GC-root check reads names
+  only, from `dev_artifacts.temp_uninspectable_ok_comms`.
+
+- **A `/proc` that hides processes refuses (TIN-7495).** With `hidepid` 1, 2 or
+  4 an inventory missed processes of this user or could not read them.
+
+- **A second mount of a root on the host itself is translated (TIN-7495).** A
+  process that used the root through the other mount held nothing.
 
 - **A `bazel_bases` dry run and report say when the process inventory was
   incomplete (TIN-7495).** They listed bases as `delete_output_base` in a state
   in which an apply cycle refuses and removes nothing. They now keep each base
-  with that reason.
+  with that reason, and a refused cycle counts no base or byte as eligible.
 
 ### Added
 

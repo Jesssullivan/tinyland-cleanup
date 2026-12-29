@@ -323,8 +323,9 @@ dev_artifacts:
 - `temp_uninspectable_ok_comms` lists the exceptions: command names (the
   `comm` field of `/proc/<pid>/stat`) of same-user processes the kernel does
   not let the user inspect and that never work inside a temp root. The default
-  covers the tailscaled SSH incubator (`tailscaled be-child ssh`), the systemd
-  user manager and `(sd-pam)`. A zombie (state `Z`) holds nothing and is always
+  covers the tailscaled SSH incubator (`tailscaled be-child ssh`). Its entries
+  for the systemd user manager and `(sd-pam)` pass nothing by themselves: those
+  two need the [proof](#user-manager-proof), and so does `tailscaled`. A zombie (state `Z`) holds nothing and is always
   ignored. What a listed process does expose is still recorded. Setting the
   key replaces the default list. `sshd-session` is deliberately not listed:
   it stays unreadable for the whole SSH session, and it may hold a forwarded
@@ -492,6 +493,10 @@ in another mount namespace, once per namespace and for every user:
   Each path of its processes that can be read is translated to the folder it is
   on this host.
 
+The same holds for this host. When a root is mounted a second time here, the
+paths of host processes and bound sockets under that second mount are translated
+to the folder in the root.
+
 A process of this user whose table cannot be read makes the inventory
 incomplete.
 
@@ -502,11 +507,14 @@ capability the other holds. The systemd user manager holds `CAP_WAKE_ALARM`, so
 its own user can never read them. Its helper `(sd-pam)` is not readable either.
 
 On Linux every inventory passes these two when they are proven, with no setting.
+The names `systemd`, `(sd-pam)` and `sd-pam` never pass a process by themselves
+in any lane, whatever a name list says. Any process can take a name.
+
 The daemon runs `/usr/bin/systemctl --system show user@<uid>.service` when a
 scan first meets such a process, and again after the scan. Each call has 5
-seconds. It gets an empty environment, so `PATH` and the bus variables of the
-daemon do not reach it. `systemctl` and the unit's program must be files only
-root can change.
+seconds, and one that gets no answer is made once more. It gets an empty
+environment, so `PATH` and the bus variables of the daemon do not reach it.
+`systemctl` and the unit's program must be files only root can change.
 
 The manager is proven when all of this holds:
 
@@ -514,8 +522,8 @@ The manager is proven when all of this holds:
   lets no other process name its main pid (`NotifyAccess=main`);
 - its parent is pid 1, its name is `systemd` and all its uids are this user;
 - its control group is `init.scope` of that unit;
-- its start time in `/proc/<pid>/stat` is no later than
-  `ExecMainStartTimestampMonotonic` and at most 10 seconds earlier.
+- its start time in `/proc/<pid>/stat` is no later than the unit's start or
+  handoff time and at most 10 seconds before the start.
 
 The helper is proven when the manager is and all of this holds:
 
@@ -523,13 +531,27 @@ The helper is proven when the manager is and all of this holds:
   user;
 - it is in the same `init.scope` and has no children;
 - it started no later than `ExecMainHandoffTimestampMonotonic`. systemd forks it
-  before it executes the manager, and every user service starts after that.
+  before it executes the manager, and every user service starts after that;
+- no other process fits. Start times are in ticks of 10 ms, so a service forked
+  in the tick of the handoff can fit too. Then the inventory is incomplete.
 
-Both must have the same start time after the scan. When `systemctl` is missing,
-slow or answers anything else, the process counts as unreadable and the reason
-says why. systemd before 256 gives no handoff time, so the helper is not proven
-there. The start times come from two clocks that differ by the time a machine
-was suspended. A manager that started after a suspend is not proven.
+Both must have the same start time after the scan.
+
+Without the proof the inventory is incomplete, and the lane removes nothing that
+depends on it. The log and the report name the pid and the reason. That is so
+when:
+
+- `systemctl` is missing, fails, is slow twice or gives an answer that is not
+  accepted;
+- systemd is older than 256 and gives no handoff time;
+- the host has been suspended since it booted. The kernel's start times then
+  count on another clock than the system manager's. The daemon reads
+  `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` before each question
+  and goes on only when the second is at most 1 ms ahead of the first. It tries
+  10 times. A clock that cannot be read refuses too.
+
+So a laptop that sleeps gets nothing from these lanes after its first suspend,
+until it boots again.
 
 A proven manager is still read where that is possible. Its command line and
 mount table count. Its children are in the same inventory. Every path a unix
@@ -539,12 +561,25 @@ base, and an eligible row lists the proven pids in `user_manager_pids`. Files
 that a service stored with the manager (`FileDescriptorStoreMax=`)
 are not seen.
 
-The name lists (`uninspectable_ok_comms` and its kin) apply as before to every
-other name. An entry `systemd`, `(sd-pam)` or `sd-pam` is a name any process can
-take, so it passes no process that the system manager's record rules out. It
-still counts where the proof cannot be made: `systemctl` gives no usable answer,
-systemd gives no handoff time, or only the start time does not fit on a machine
-that has been suspended. The unit lists apply as before.
+The name lists (`uninspectable_ok_comms` and its kin) apply to every other name,
+with one condition. An entry `tailscaled` passes a process only when all its uids
+are this user and its parent is the `MainPID` of `tailscaled.service`, with all
+uids 0. Tailscale 1.104 has a root process of the same name between the two,
+which may be there. An SSH session that outlives a restart of tailscaled is
+therefore not proven until it ends. The process can hold files for an SFTP
+client, and they are not seen. The unit lists apply as before.
+
+### Whose processes count
+
+On Linux an inventory counts a process as this user's by its real, effective or
+saved uid. A setuid program such as `passwd` or `fusermount3` keeps the real uid
+of the user who started it. The kernel refuses its links, so it makes the
+inventory incomplete until it ends or a unit or name list has it. On a desktop
+`fusermount3` runs as long as the session, in `xdg-document-portal.service`. A
+process whose owner cannot be read makes the inventory incomplete too.
+
+A `/proc` that is mounted with `hidepid=` other than `0` or `off` can leave such
+a process out of its listing. Every inventory refuses there.
 
 ### Cycle refusals
 

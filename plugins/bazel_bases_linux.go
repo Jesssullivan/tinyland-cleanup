@@ -72,9 +72,9 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 
 // bbScanProc reads every process this user can see: command lines (world
 // readable) and, where readable, cwd, root, open fds and mappings. A process
-// of this user whose fd table cannot be read makes the inventory incomplete,
-// which keeps every base (R-C622 own_uninspectable). The exceptions are a
-// zombie, a listed comm, a process in a listed user unit (opts.OKUnits) and,
+// of this user (procOurs) whose fd table cannot be read makes the inventory
+// incomplete, which keeps every base (R-C622 own_uninspectable). The exceptions
+// are a zombie, a listed comm (procUserManager.lists), a process in a listed user unit (opts.OKUnits) and,
 // for a lane that sets SkipSSHDSessions, a process the kernel's own parent
 // chain proves is an SSH session process. That one is recorded in skipped. A
 // lane that sets SSHDSessionSockets lets it pass too and reads bound sockets.
@@ -85,18 +85,19 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 // read for an instant.
 //
 // The systemd user manager and its helper pass in every lane when the system
-// manager's record proves them (procUserManager), whatever the lists say. A
-// listed name of theirs passes no other process while that record answers. What
-// they hold stays unread, but for the sockets they could have bound: those are
-// in the kernel's table, which is then read.
+// manager's record proves them (procUserManager), and only then: a list entry
+// with one of their names counts for nothing (procOKComms). What they hold stays
+// unread, but for the sockets they could have bound: those are in the kernel's
+// table, which is then read.
 func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActivityOptions) *bbActivity {
 	a := newBBActivity()
 	a.scope = runScopeFrom(ctx)
 	a.manager = newProcUserManager(ctx, procRoot, uid)
-	okComms := procCommSet(opts.OKComms)
+	okComms := procOKComms(opts.OKComms)
 	okUnits := procCommSet(opts.OKUnits)
 	at := map[int]int{} // pid to its place in a.procs
 	ns := newProcNamespaces(procRoot, opts.Within, a.indexer(opts.Within))
+	a.here = ns.here
 	read := map[int]bool{} // settled: read in full, gone or excepted
 	inspect := func(pid int, d string) (why string) {
 		defer func() { read[pid] = why == "" }()
@@ -186,8 +187,9 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 // bbReadProc indexes what one process holds. It returns why the process could
 // not be read when that leaves the inventory incomplete, else "".
 //
-// A path of a process in another mount namespace is indexed as the kernel prints
-// it and as the folder of this host it is (procNamespaces).
+// A path of a process in another mount namespace, or through a second mount on
+// this host, is indexed as the kernel prints it and as the folder of the scanned
+// tree it is (procNamespaces).
 func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid int, okComms, okUnits map[string]bool, opts bbActivityOptions) string {
 	mounts, nsErr := ns.table(pid, d)
 	index := func(path, why string) {
@@ -224,18 +226,21 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 		ferr = refused
 	}
 	if ferr != nil {
-		if os.IsNotExist(ferr) || !bbOwnedBy(d, uid) {
+		if os.IsNotExist(ferr) {
 			return ""
+		}
+		if ours, why := bbOurs(d, pid, uid); !ours {
+			return why
 		}
 		comm, state := procCommState(d)
 		unit, inUnit := procUserUnit(d, uid)
 		switch {
-		case state != "Z" && a.manager.passes(pid, d):
+		case state == "Z" || a.manager.lists(okComms, pid, comm):
+			return ""
+		case a.manager.passes(pid, comm):
 			if nsErr != nil {
 				return fmt.Sprintf("pid %d mount table unreadable: %v", pid, nsErr)
 			}
-			return ""
-		case state == "Z" || a.manager.listed(okComms, comm, pid, d):
 			return ""
 		case inUnit && okUnits[unit]:
 			return ""
@@ -251,7 +256,10 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 		}
 		return fmt.Sprintf("pid %d (%s) fd unreadable: %v%s", pid, comm, ferr, a.manager.doubt(pid))
 	}
-	if nsErr != nil && bbOwnedBy(d, uid) {
+	if nsErr != nil {
+		if ours, why := bbOurs(d, pid, uid); !ours {
+			return why
+		}
 		return fmt.Sprintf("pid %d mount table unreadable: %v", pid, nsErr)
 	}
 	why := ""
@@ -275,14 +283,15 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 	return why
 }
 
-// bbOwnedBy reports whether the /proc directory d belongs to uid.
-func bbOwnedBy(d string, uid int) bool {
-	st, err := os.Stat(d)
+// bbOurs reports whether the unreadable process in d is one of uid (procOurs).
+// If not, why is "" or says that its owner is not known, which leaves the
+// inventory incomplete.
+func bbOurs(d string, pid, uid int) (ours bool, why string) {
+	ours, err := procOurs(d, uid)
 	if err != nil {
-		return false
+		return false, fmt.Sprintf("pid %d has an unknown owner: %v", pid, err)
 	}
-	sys, ok := st.Sys().(*syscall.Stat_t)
-	return ok && int(sys.Uid) == uid
+	return ours, ""
 }
 
 // indexPod records what an unreadable pod process could be using and reports
@@ -303,7 +312,7 @@ func (a *bbActivity) indexPod(procRoot, d string, pid int, comm string, within [
 // not, from /proc/net/unix text. An lsof listing names the same paths.
 func bbIndexBoundSockets(a *bbActivity, text string, within []string) {
 	for _, path := range boundSocketPaths(text) {
-		a.index(path, "unix socket "+path, within)
+		a.indexHere(path, "unix socket "+path, within)
 	}
 }
 
@@ -422,15 +431,18 @@ func bbReadMountinfo(path string) ([]string, error) {
 func bbIndexProcEnviron(a *bbActivity, index func(path, why string), procRoot, d string, pid, uid int, okComms, okUnits map[string]bool, opts bbActivityOptions) string {
 	raw, err := os.ReadFile(filepath.Join(d, "environ"))
 	if err != nil {
-		if os.IsNotExist(err) || !bbOwnedBy(d, uid) {
+		if os.IsNotExist(err) {
 			return ""
+		}
+		if ours, why := bbOurs(d, pid, uid); !ours {
+			return why
 		}
 		comm, state := procCommState(d)
 		unit, inUnit := procUserUnit(d, uid)
-		if state == "Z" || a.manager.listed(okComms, comm, pid, d) || (inUnit && okUnits[unit]) || a.indexPod(procRoot, d, pid, comm, opts.Within) {
+		if state == "Z" || a.manager.lists(okComms, pid, comm) || a.manager.passes(pid, comm) || (inUnit && okUnits[unit]) || a.indexPod(procRoot, d, pid, comm, opts.Within) {
 			return ""
 		}
-		return fmt.Sprintf("pid %d (%s) environment unreadable: %v", pid, comm, err)
+		return fmt.Sprintf("pid %d (%s) environment unreadable: %v%s", pid, comm, err, a.manager.doubt(pid))
 	}
 	bbIndexEnviron(index, pid, strings.Split(string(raw), "\x00"), opts)
 	return ""

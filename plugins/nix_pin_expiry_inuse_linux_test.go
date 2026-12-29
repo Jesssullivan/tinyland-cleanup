@@ -13,7 +13,7 @@ import (
 // bbScanProc reads it; no process is inspected or started.
 func fakePinProc(t *testing.T, pid string, cmdline string, links map[string]string, maps string) string {
 	t.Helper()
-	root := t.TempDir()
+	root := newFakeProcTree(t).dir
 	d := filepath.Join(root, pid)
 	if err := os.MkdirAll(filepath.Join(d, "fd"), 0o755); err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestPinExpiryFakeLsofSparesPin(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.Nix.PinExpiryLsof = lsof
-	proc := t.TempDir() // an empty /proc: only the lsof listing names the path
+	proc := newFakeProcTree(t).dir // an empty /proc: only the lsof listing names the path
 	f.p.pinActivity = func(ctx context.Context, opts bbActivityOptions) *bbActivity {
 		return bbScanProc(ctx, proc, -1, os.Getuid(), opts)
 	}

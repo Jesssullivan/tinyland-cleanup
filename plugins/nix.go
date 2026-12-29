@@ -187,7 +187,7 @@ func (p *NixPlugin) PlanCleanup(ctx context.Context, level CleanupLevel, cfg *co
 	}
 	plan.Warnings = append(plan.Warnings, pinWarnings...)
 
-	staleTargets, staleMetadata, staleWarnings := p.planStaleGCRoots(cfg)
+	staleTargets, staleMetadata, staleWarnings := p.planStaleGCRoots(ctx, cfg)
 	plan.Targets = append(plan.Targets, staleTargets...)
 	for key, value := range staleMetadata {
 		plan.Metadata[key] = value
@@ -267,7 +267,7 @@ func (p *NixPlugin) Cleanup(ctx context.Context, level CleanupLevel, cfg *config
 
 	// Rewritten every poll while reaping is on, empty when nothing is stale,
 	// so the root job never replays an old list (review H2).
-	p.publishStaleGCRootCandidates(cfg, logger)
+	p.publishStaleGCRootCandidates(ctx, cfg, logger)
 
 	// Pins are refreshed every poll, not only when a GC is due: two
 	// hook-changing switches inside one GC gap would otherwise replace the

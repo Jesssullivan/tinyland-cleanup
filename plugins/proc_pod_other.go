@@ -18,15 +18,15 @@ type procUserManager struct{}
 
 func newProcUserManager(context.Context, string, int) *procUserManager { return nil }
 
+func (*procUserManager) lists(okComms map[string]bool, _ int, comm string) bool {
+	return okComms[comm]
+}
 func (*procUserManager) passes(int, string) bool { return false }
 func (*procUserManager) doubt(int) string        { return "" }
-func (*procUserManager) listed(ok map[string]bool, comm string, _ int, _ string) bool {
-	return ok[comm]
-}
-func (*procUserManager) count() int     { return 0 }
-func (*procUserManager) pids() []int    { return nil }
-func (*procUserManager) settle() string { return "" }
-func (*procUserManager) note() string   { return "" }
+func (*procUserManager) count() int              { return 0 }
+func (*procUserManager) pids() []int             { return nil }
+func (*procUserManager) settle() string          { return "" }
+func (*procUserManager) note() string            { return "" }
 
 // procStartTime reads a Linux /proc.
 func procStartTime(string, string) time.Time { return time.Time{} }
@@ -40,4 +40,8 @@ type procNamespaces struct{}
 func newProcNamespaces(string, []string, func(path, why string)) *procNamespaces { return nil }
 
 func (*procNamespaces) table(int, string) ([]procMount, error) { return nil, nil }
+func (*procNamespaces) here(string) []string                   { return nil }
 func (*procNamespaces) translate([]procMount, string) []string { return nil }
+
+// procHidden asks about a Linux mount option.
+func procHidden(string) error { return nil }

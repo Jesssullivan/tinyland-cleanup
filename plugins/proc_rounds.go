@@ -30,8 +30,12 @@ var procRoundDelay = 200 * time.Millisecond
 // files no longer exist: a refused read alone never settles one.
 //
 // Each round lists /proc again, so a child that an exiting process left behind
-// is read too, when there is another round.
+// is read too, when there is another round. A /proc that hides processes is an
+// error (procHidden): what it does not list cannot be missed.
 func procRounds(ctx context.Context, procRoot string, inspect func(pid int, dir string) string) ([]string, error) {
+	if err := procHidden(procRoot); err != nil {
+		return nil, err
+	}
 	settled := map[int]bool{}
 	open := map[int]string{}
 	for round := 0; round < procReadRounds; round++ {

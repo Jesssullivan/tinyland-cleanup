@@ -13,6 +13,10 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/Jesssullivan/tinyland-cleanup/config"
 )
 
 // managerFixture is a /proc with the user manager (pid 2804) and its helper
@@ -37,7 +41,28 @@ func init() {
 	askUserManager = func(context.Context, int) (userManagerRecord, error) {
 		return userManagerRecord{}, errors.New("tests ask no system manager")
 	}
-	procSuspended = func() bool { return false }
+	askTailscaledPID = func(context.Context) (int, error) { return fixtureTailscaledPID, nil }
+	procReadClock = func(int32) (int64, error) { return 0, nil }
+}
+
+// hostClock is the real clock, which init replaces.
+var hostClock = procReadClock
+
+// setClock makes this host's clocks read as given until the test ends.
+func setClock(t *testing.T, read func(id int32) (int64, error)) {
+	previous := procReadClock
+	t.Cleanup(func() { procReadClock = previous })
+	procReadClock = read
+}
+
+// sleptFor is a clock of a host that was suspended for d.
+func sleptFor(d time.Duration) func(int32) (int64, error) {
+	return func(id int32) (int64, error) {
+		if id == unix.CLOCK_BOOTTIME {
+			return int64(d), nil
+		}
+		return 0, nil
+	}
 }
 
 // managerNames are the names lab's lists carry for the two processes.
@@ -178,6 +203,9 @@ func TestUserManagerLiesRefuse(t *testing.T) {
 		"no handoff time": {
 			func(f *managerFixture) { f.record.handoff = 0 },
 			[]string{"pid 2870 ((sd-pam))", "no handoff time"}, nil},
+		"a service forked in the tick of the handoff": {
+			func(f *managerFixture) { f.hidden(5000, 2804, "(sd-pam)", managerScope, 2501) },
+			[]string{"pid 2870 and pid 5000 both fit the user manager's one (sd-pam) helper"}, nil},
 		"the main pid was used again": {
 			func(f *managerFixture) { f.start(2804, "systemd", 2600) },
 			[]string{"pid 2804 (systemd)", "the system manager says 24965106"}, nil},
@@ -261,50 +289,442 @@ func TestUserManagerLiesRefuse(t *testing.T) {
 	}
 }
 
-// A list entry is a name any process can take. While the system manager's record
-// answers, an entry for the manager or its helper passes no other process.
-func TestNameListsPassNoFalseUserManager(t *testing.T) {
+// managerLanes are the lanes whose default name list has one of the manager's
+// names, each with its own scan options and that list. They return why the lane
+// refuses, or "".
+func managerLanes() map[string]func(ctx context.Context, f *managerFixture) string {
+	cfg := config.DefaultConfig()
+	scan := func(opts bbActivityOptions) func(context.Context, *managerFixture) string {
+		return func(ctx context.Context, f *managerFixture) string { return f.scan(ctx, opts).complete() }
+	}
+	return map[string]func(context.Context, *managerFixture) string{
+		"bazel_bases":               scan(bbActivityOptions{OKComms: cfg.BazelBases.UninspectableOKComms, SkipSSHDSessions: true}),
+		"bazel repository contents": scan(bbActivityOptions{OKComms: bazelRepoContentsActivityOptions(cfg, nil).OKComms, SkipSSHDSessions: true}),
+		// Its default list is empty. Sting's has the two helper names.
+		"nix pin expiry": scan(bbActivityOptions{OKComms: managerNames, SkipSSHDSessions: true}),
+		"retention":      scan((&RetentionPlugin{goos: PlatformLinux}).activityOptions(cfg, nil)),
+		"home_lanes":     scan(bbActivityOptions{OKComms: cfg.HomeLanes.UninspectableOKComms}),
+		"shm_scratch":    scan(bbActivityOptions{OKComms: cfg.ShmScratch.UninspectableOKComms}),
+		"dev_artifacts temp": func(ctx context.Context, f *managerFixture) string {
+			_, err := temporaryRootActivityFromProc(ctx, f.tree.dir, []string{f.t.TempDir()}, f.t.TempDir(), cfg.DevArtifacts.TempUninspectableOKComms, nil)
+			return errText(err)
+		},
+		"nix GC roots": func(ctx context.Context, f *managerFixture) string {
+			previous := tempProcRoot
+			tempProcRoot = f.tree.dir
+			defer func() { tempProcRoot = previous }()
+			_, err := nixLiveCwds(ctx, cfg.DevArtifacts.TempUninspectableOKComms, nil)
+			return errText(err)
+		},
+	}
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// A list entry is a name any process can take, so it passes none of the
+// manager's names in any lane, also where the proof cannot be made. Each refusal
+// names the pid and the reason, in the lane's result and for the cycle's report.
+func TestNameListsNeverPassTheManagersNames(t *testing.T) {
+	slept := func(f *managerFixture) { setClock(f.t, sleptFor(15*time.Minute)) }
+	const suspended = "pid 2804 (systemd)|not proven to be the user manager|suspended for at least 15m0s"
+	silent := func(f *managerFixture) { f.err = errors.New("no answer in time") }
+	old := func(f *managerFixture) { f.record.handoff = 0 }
+	late := func(f *managerFixture) {
+		slept(f)
+		f.start(2804, "systemd", 902496)
+		f.start(2870, "(sd-pam)", 902501)
+	}
+	// below adds root processes to be the parents of pid 5000: pid 1, and each
+	// other as a child of the one before.
+	below := func(pids ...int) func(f *managerFixture) {
+		return func(f *managerFixture) {
+			addStatusProc(f.tree, 1, 0, "systemd", 0)
+			parent := 1
+			for _, pid := range pids {
+				addStatusProc(f.tree, pid, parent, "tailscaled", 0)
+				parent = pid
+			}
+		}
+	}
+	errSecond := errors.New("no second answer")
+	tailscaledSays := func(pid int, err error) func(f *managerFixture) {
+		return func(f *managerFixture) {
+			below(fixtureTailscaledPID)(f)
+			previous, n := askTailscaledPID, 0
+			f.t.Cleanup(func() { askTailscaledPID = previous })
+			askTailscaledPID = func(context.Context) (int, error) {
+				if n++; n == 1 && (err == nil || err == errSecond) {
+					return fixtureTailscaledPID, nil
+				}
+				return pid, err
+			}
+		}
+	}
+	// A setuid program keeps the real uid of the user who started it. The kernel
+	// refuses its links, as it does for each other process here.
+	uids := func(comm string, uids ...int) func(f *managerFixture) {
+		return func(f *managerFixture) {
+			f.hidden(5000, 3336, comm, "/app.slice/x.service", 9000)
+			addStatusProc(f.tree, 5000, 3336, comm, uids...)
+		}
+	}
+	mounted := func(options string) func(f *managerFixture) {
+		return func(f *managerFixture) { f.tree.mountedAs(options) }
+	}
+	me, other := os.Geteuid(), os.Geteuid()+7
 	for name, tc := range map[string]struct {
-		pid, ppid int
-		comm      string
-		ticks     int
-		change    func(f *managerFixture)
-		passes    bool
+		comm   string // of pid 5000, "" for no such process
+		ppid   int
+		ticks  int
+		change func(f *managerFixture)
+		want   string // "" passes
 	}{
-		"a service named systemd":                  {5000, 2804, "systemd", 9000, nil, false},
-		"a service named (sd-pam)":                 {5000, 2804, "(sd-pam)", 9000, nil, false},
-		"a service named sd-pam":                   {5000, 2804, "sd-pam", 9000, nil, false},
-		"an orphan of pid 1 named (sd-pam)":        {5000, 1, "(sd-pam)", 2501, nil, false},
-		"another listed name":                      {5000, 2804, "tailscaled", 9000, nil, true},
-		"no answer":                                {5000, 2804, "(sd-pam)", 9000, func(f *managerFixture) { f.err = errors.New("none") }, true},
-		"no handoff time":                          {5000, 2804, "(sd-pam)", 9000, func(f *managerFixture) { f.record.handoff = 0 }, true},
-		"a host that slept":                        {5000, 2804, "(sd-pam)", 9000, func(*managerFixture) { procSuspended = func() bool { return true } }, true},
-		"a host that slept, a child of another":    {5000, 3336, "(sd-pam)", 9000, func(*managerFixture) { procSuspended = func() bool { return true } }, false},
-		"a host that slept, a second main process": {5000, 1, "systemd", 9000, func(*managerFixture) { procSuspended = func() bool { return true } }, false},
+		"the real two":                        {"", 0, 0, nil, ""},
+		"the real two, slept after the login": {"", 0, 0, slept, suspended},
+		"the clocks cannot be read": {"", 0, 0, func(f *managerFixture) {
+			setClock(f.t, func(int32) (int64, error) { return 0, errors.New("no clock") })
+		}, "pid 2804 (systemd)|not known whether this host has been suspended|no clock"},
+		"a service named systemd":                   {"systemd", 2804, 9000, nil, "pid 5000 (systemd)|not proven|is pid 2804"},
+		"a service named (sd-pam)":                  {"(sd-pam)", 2804, 9000, nil, "pid 5000 ((sd-pam))|not proven|after the manager took over"},
+		"a service named sd-pam":                    {"sd-pam", 2804, 9000, nil, "pid 5000 (sd-pam)|not proven|names no process sd-pam"},
+		"an orphan of pid 1 named (sd-pam)":         {"(sd-pam)", 1, 2501, nil, "pid 5000 ((sd-pam))|its parent is pid 1"},
+		"slept, a service named (sd-pam)":           {"(sd-pam)", 2804, 9000, slept, suspended},
+		"slept, a service named systemd":            {"systemd", 2804, 9000, slept, suspended},
+		"slept before the login":                    {"", 0, 0, late, suspended},
+		"no answer":                                 {"", 0, 0, silent, "pid 2804 (systemd)|no answer in time"},
+		"no answer, a service named (sd-pam)":       {"(sd-pam)", 2804, 9000, silent, "pid 2804 (systemd)|no answer in time"},
+		"no handoff time":                           {"", 0, 0, old, "pid 2870 ((sd-pam))|systemd before 256"},
+		"no handoff time, a service named (sd-pam)": {"(sd-pam)", 2804, 9000, old, "pid 2870 ((sd-pam))|systemd before 256"},
+		"a second helper in the same tick":          {"(sd-pam)", 2804, 2501, nil, "pid 2870 and pid 5000 both fit"},
+
+		// The shapes on honey and bumble, and on mbp-13.
+		"tailscaled's SSH process":                       {"tailscaled", fixtureTailscaledPID, 9000, below(fixtureTailscaledPID), ""},
+		"tailscaled's SSH process below its ssh-monitor": {"tailscaled", 2400, 9000, below(fixtureTailscaledPID, 2400), ""},
+		"a service named tailscaled":                     {"tailscaled", 2804, 9000, below(fixtureTailscaledPID), "pid 5000 (tailscaled)|not proven to be a process of tailscaled.service|its parent, pid 2804 (systemd)"},
+		"an orphan named tailscaled":                     {"tailscaled", 1, 9000, below(fixtureTailscaledPID), "pid 5000 (tailscaled)|pid 2319, is none of its parents"},
+		"a root tailscaled that is not the service":      {"tailscaled", 7000, 9000, below(7000), "pid 5000 (tailscaled)|pid 2319, is none of its parents"},
+		"a parent with one uid of the user": {"tailscaled", 2400, 9000, func(f *managerFixture) {
+			below(fixtureTailscaledPID, 2400)(f)
+			addStatusProc(f.tree, 2400, fixtureTailscaledPID, "tailscaled", me, 0, 0, 0)
+			f.write("2400/environ", "")
+			if err := os.Symlink("/", filepath.Join(f.tree.dir, "2400", "cwd")); err != nil {
+				f.t.Fatal(err)
+			}
+		}, "pid 5000 (tailscaled)|its parent, pid 2400 (tailscaled), has uids"},
+		"no answer for tailscaled":            {"tailscaled", fixtureTailscaledPID, 9000, tailscaledSays(0, errors.New("no unit")), "pid 5000 (tailscaled)|no unit"},
+		"tailscaled restarts during the scan": {"tailscaled", fixtureTailscaledPID, 9000, tailscaledSays(2320, nil), "pid 5000 passed as a process of tailscaled.service|tailscaled.service changed"},
+		"no second answer for tailscaled":     {"tailscaled", fixtureTailscaledPID, 9000, tailscaledSays(0, errSecond), "pid 5000 passed as a process of tailscaled.service|no second answer"},
+
+		"a setuid program of this user":        {"", 0, 0, uids("passwd", me, 0, 0, 0), "pid 5000 (passwd)"},
+		"a process with this user's saved uid": {"", 0, 0, uids("sudo", 0, 0, me, 0), "pid 5000 (sudo)"},
+		"a process that acts as this user":     {"", 0, 0, uids("server", 0, me, 0, me), "pid 5000 (server)"},
+		"a process of another user":            {"", 0, 0, uids("passwd", other, 0, 0, 0), ""},
+		"a process with no owner": {"", 0, 0, func(f *managerFixture) {
+			f.hidden(5000, 3336, "passwd", "/app.slice/x.service", 9000)
+			f.write("5000/status", "Name:\tpasswd\n")
+		}, "pid 5000|its status names no owner"},
+
+		"hidepid=off":        {"", 0, 0, mounted("rw,gid=5,hidepid=off"), ""},
+		"hidepid=noaccess":   {"", 0, 0, mounted("rw,hidepid=noaccess"), "hides processes (hidepid=noaccess)"},
+		"hidepid=invisible":  {"", 0, 0, mounted("rw,gid=5,hidepid=invisible"), "hides processes (hidepid=invisible)"},
+		"hidepid=ptraceable": {"", 0, 0, mounted("rw,hidepid=ptraceable"), "hides processes (hidepid=ptraceable)"},
+		"hidepid=2":          {"", 0, 0, mounted("rw,hidepid=2"), "hides processes (hidepid=2)"},
+		"no table of the mounts": {"", 0, 0, func(f *managerFixture) {
+			if err := os.Remove(filepath.Join(f.tree.dir, "self", "mountinfo")); err != nil {
+				f.t.Fatal(err)
+			}
+		}, "not known whether"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			f := newManagerFixture(t)
-			t.Cleanup(func() { procSuspended = func() bool { return false } })
-			f.hidden(tc.pid, tc.ppid, tc.comm, managerScope, tc.ticks)
-			if tc.change != nil {
-				tc.change(f)
-			}
-			why := f.scan(context.Background(), bbActivityOptions{OKComms: managerNames}).complete()
-			_, err := temporaryRootActivityFromProc(context.Background(), f.tree.dir, []string{t.TempDir()}, t.TempDir(), managerNames, nil)
-			if tc.passes {
-				if why != "" || err != nil {
-					t.Fatalf("refused: %q, temp lane %v", why, err)
-				}
-				return
-			}
-			want := fmt.Sprintf("pid %d (%s)", tc.pid, tc.comm)
-			if !strings.Contains(why, ": "+want) || !strings.Contains(why, "not proven") {
-				t.Errorf("refusal %q", why)
-			}
-			if err == nil || !strings.Contains(err.Error(), want) {
-				t.Errorf("temp lane: %v", err)
+			for lane, refuses := range managerLanes() {
+				t.Run(lane, func(t *testing.T) {
+					f := newManagerFixture(t)
+					if tc.comm != "" {
+						f.hidden(5000, tc.ppid, tc.comm, managerScope, tc.ticks)
+					}
+					if tc.change != nil {
+						tc.change(f)
+					}
+					scope := NewRunScope("lane", time.Time{}, 0, 0)
+					why := refuses(WithRunScope(context.Background(), scope), f)
+					noted, note := scope.Inventory()
+					if tc.want == "" {
+						if why != "" || !strings.Contains(note, "pid 2804 is the main process") || !strings.Contains(note, "pid 2870 is its (sd-pam) helper") {
+							t.Fatalf("refused: %q, note %q", why, note)
+						}
+						return
+					}
+					if why == "" {
+						t.Fatal("the lane passed it")
+					}
+					for _, want := range strings.Split(tc.want, "|") {
+						if !strings.Contains(why, want) {
+							t.Errorf("refusal %q lacks %q", why, want)
+						}
+					}
+					// activeTempArtifactRoots notes the temp lane's refusal.
+					if lane != "dev_artifacts temp" && !slices.Equal(noted, []string{why}) {
+						t.Errorf("noted %q, want the refusal", noted)
+					}
+				})
 			}
 		})
+	}
+}
+
+// The lane decides on the one name it reads. Here the stat file gives another
+// name at every read, as when a process changes its name during the check.
+func TestANameThatChangesBetweenReadsRefuses(t *testing.T) {
+	for _, names := range [][]string{
+		{"(sd-pam)", "sleeper"}, {"sleeper", "(sd-pam)"}, {"systemd", "sleeper"}, {"sleeper", "systemd"},
+		{"sd-pam", "sleeper"}, {"(sd-pam)", "systemd"},
+	} {
+		for _, status := range names {
+			for lane, refuses := range managerLanes() {
+				t.Run(strings.Join(names, " to ")+", status "+status+", "+lane, func(t *testing.T) {
+					f := newManagerFixture(t)
+					f.hidden(5000, 2804, status, managerScope, 9000)
+					reads := 0
+					changeStatNames(t, "/5000/stat", func() string {
+						reads++
+						return names[(reads-1)%len(names)]
+					})
+					why := refuses(context.Background(), f)
+					if !strings.Contains(why, "pid 5000 (") {
+						t.Fatalf("refusal %q", why)
+					}
+					if reads < procReadRounds {
+						t.Fatalf("the name was read %d times, want once a round", reads)
+					}
+				})
+			}
+		}
+	}
+}
+
+// changeStatNames makes every read of the stat file at suffix show next().
+func changeStatNames(t *testing.T, suffix string, next func() string) {
+	previous := procStatFile
+	t.Cleanup(func() { procStatFile = previous })
+	procStatFile = func(path string) ([]byte, error) {
+		raw, err := previous(path)
+		if err != nil || !strings.HasSuffix(path, suffix) {
+			return raw, err
+		}
+		s := string(raw)
+		return []byte(s[:strings.Index(s, "(")+1] + next() + s[strings.LastIndex(s, ")"):]), nil
+	}
+}
+
+// A child the manager has just forked is called systemd until it starts its
+// program. It is read again, and it no longer counts once it can be read.
+func TestAForkedChildOfTheManagerIsReadAgain(t *testing.T) {
+	for lane, refuses := range managerLanes() {
+		t.Run(lane, func(t *testing.T) {
+			f := newManagerFixture(t)
+			readlink, readDir := tempProcReadlink, tempProcReadDir
+			f.hidden(5000, 2804, "systemd", "/app.slice/x.service", 9000)
+			child := filepath.Join(f.tree.dir, "5000")
+			if err := os.Symlink("/", filepath.Join(child, "cwd")); err != nil {
+				t.Fatal(err)
+			}
+			for _, name := range []string{"environ", "maps"} {
+				f.write("5000/"+name, "")
+			}
+			reads := 0
+			changeStatNames(t, "/5000/stat", func() string {
+				if reads++; reads == 2 {
+					// It has started its program. The proven two stay unreadable.
+					tempProcReadlink, tempProcReadDir = readlink, readDir
+					denyProcReads(t, f.denied[:2], f.denied[:2])
+				}
+				return "systemd"
+			})
+			if why := refuses(context.Background(), f); why != "" || reads != 2 {
+				t.Fatalf("refused after %d reads: %q", reads, why)
+			}
+		})
+	}
+}
+
+// systemd since 256 records the start before it forks. Honey's record is 4.9 ms
+// before the end of its clock tick, so a slower fork shows the next one.
+func TestUserManagerMayStartATickAfterTheRecord(t *testing.T) {
+	f := newManagerFixture(t)
+	f.start(2804, "systemd", 2497)
+	if why := f.scan(context.Background(), bbActivityOptions{}).complete(); why != "" {
+		t.Fatal(why)
+	}
+	f.record.handoff = 0 // the record of an older systemd is made after the fork
+	if why := f.scan(context.Background(), bbActivityOptions{}).complete(); !strings.Contains(why, "it started at 24970000 us after boot") {
+		t.Fatalf("refusal %q", why)
+	}
+}
+
+// One slow or failed call gets a second try. Two refuse, and an answer that is
+// not accepted is not asked for again.
+func TestSystemManagerIsAskedTwiceAtMost(t *testing.T) {
+	run, limit := runSystemctl, userManagerAskTimeout
+	t.Cleanup(func() { runSystemctl, userManagerAskTimeout = run, limit })
+	userManagerAskTimeout = 20 * time.Millisecond
+	const unit = "user@1000.service"
+	slow := func(ctx context.Context) ([]byte, error) {
+		<-ctx.Done()
+		return []byte("MainPID=4\n"), nil // too late to count
+	}
+	fails := func(context.Context) ([]byte, error) { return nil, errors.New("exit status 1") }
+	answers := func(context.Context) ([]byte, error) { return []byte("MainPID=4\n"), nil }
+	for name, tc := range map[string]struct {
+		tries []func(context.Context) ([]byte, error)
+		want  string // of the error
+	}{
+		"at once":           {[]func(context.Context) ([]byte, error){answers}, ""},
+		"slow, then":        {[]func(context.Context) ([]byte, error){slow, answers}, ""},
+		"fails, then":       {[]func(context.Context) ([]byte, error){fails, answers}, ""},
+		"slow twice":        {[]func(context.Context) ([]byte, error){slow, slow, answers}, "(tries: 2): context deadline exceeded"},
+		"slow, then failed": {[]func(context.Context) ([]byte, error){slow, fails, answers}, "(tries: 2): exit status 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			n := 0
+			runSystemctl = func(ctx context.Context, _, _ string) ([]byte, error) {
+				n++
+				return tc.tries[n-1](ctx)
+			}
+			out, err := systemManagerAnswer(context.Background(), unit, "MainPID")
+			if tc.want == "" && (err != nil || out != "MainPID=4\n" || n != len(tc.tries)) {
+				t.Fatalf("%q %v after %d tries", out, err, n)
+			}
+			if tc.want != "" && (err == nil || !strings.Contains(err.Error(), tc.want) || n != 2 || out != "") {
+				t.Fatalf("%q %v after %d tries, want %q", out, err, n, tc.want)
+			}
+		})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	n := 0
+	runSystemctl = func(context.Context, string, string) ([]byte, error) { n++; cancel(); return nil, errors.New("killed") }
+	if _, err := systemManagerAnswer(ctx, unit, "MainPID"); err == nil || n != 1 {
+		t.Fatalf("a cancelled run asked %d times: %v", n, err)
+	}
+}
+
+// The clock that counts a suspend is ahead for good once the host has slept. A
+// process that waits between the reads sees a difference too, so only a close
+// read decides that there was no suspend, and only the read after it that there
+// was one.
+func TestProcClocksAgree(t *testing.T) {
+	const us, ms = int64(time.Microsecond), int64(time.Millisecond)
+	close, wait := [3]int64{0, us, 2 * us}, [3]int64{0, 5 * ms, 5*ms + us}
+	for name, tc := range map[string]struct {
+		tries [][3]int64 // the last one repeats
+		want  string
+		asks  int
+	}{
+		"never slept":                 {[][3]int64{close}, "", 1},
+		"at the limit":                {[][3]int64{{0, ms, ms}}, "", 1},
+		"preempted, then close":       {[][3]int64{wait, wait, close}, "", 3},
+		"preempted at every try":      {[][3]int64{wait}, "never read close enough", procClockTries},
+		"slept":                       {[][3]int64{{0, 60000 * ms, us}}, "suspended for at least 59.999999s", 1},
+		"slept for a moment":          {[][3]int64{{0, ms + 2*us, us}}, "suspended for at least 1.001ms", 1},
+		"slept, preempted at reading": {[][3]int64{{0, 9 * ms, 5 * ms}}, "suspended for at least 4ms", 1},
+		"the clock went backwards":    {[][3]int64{{5, 0, 5}}, "never read close enough", procClockTries},
+	} {
+		t.Run(name, func(t *testing.T) {
+			reads := 0
+			setClock(t, func(id int32) (int64, error) {
+				if want := []int32{unix.CLOCK_MONOTONIC, unix.CLOCK_BOOTTIME, unix.CLOCK_MONOTONIC}[reads%3]; id != want {
+					t.Errorf("read %d is of clock %d, want %d", reads, id, want)
+				}
+				reads++
+				return tc.tries[min((reads-1)/3, len(tc.tries)-1)][(reads-1)%3], nil
+			})
+			if got := errText(procClocksAgree()); (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
+				t.Errorf("%q, want %q", got, tc.want)
+			}
+			if reads != 3*tc.asks {
+				t.Errorf("%d reads, want %d", reads, 3*tc.asks)
+			}
+		})
+	}
+	for bad := 0; bad < 3; bad++ {
+		reads := 0
+		setClock(t, func(int32) (int64, error) {
+			if reads++; reads == bad+1 {
+				return 0, errors.New("no clock")
+			}
+			return 0, nil
+		})
+		if err := procClocksAgree(); err == nil {
+			t.Errorf("an error at read %d passed", bad)
+		}
+	}
+}
+
+// A suspend after the first question leaves the second without an answer.
+func TestASuspendDuringTheScanRefuses(t *testing.T) {
+	for lane, refuses := range managerLanes() {
+		t.Run(lane, func(t *testing.T) {
+			f := newManagerFixture(t)
+			f.onAsk = func(n int) { setClock(t, sleptFor(time.Minute)) }
+			if why := refuses(context.Background(), f); !strings.Contains(why, "suspended for at least 1m0s") {
+				t.Fatalf("refusal %q", why)
+			}
+		})
+	}
+}
+
+// An SSH session may end during a scan. Its process then holds nothing.
+func TestTailscaledsSSHProcessMayEndDuringTheScan(t *testing.T) {
+	f := newManagerFixture(t)
+	f.denied = append(f.denied, f.tree.addTailscaled(5000, f.uid, ""))
+	denyProcReads(t, f.denied, f.denied)
+	f.onAsk = func(n int) {
+		if n == 2 {
+			if err := os.RemoveAll(filepath.Join(f.tree.dir, "5000")); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if why := f.scan(context.Background(), bbActivityOptions{OKComms: managerNames}).complete(); why != "" || f.asked != 2 {
+		t.Fatalf("asked %d, refusal %q", f.asked, why)
+	}
+	// Without a list entry the name says nothing, proven or not.
+	f = newManagerFixture(t)
+	f.denied = append(f.denied, f.tree.addTailscaled(5000, f.uid, ""))
+	denyProcReads(t, f.denied, f.denied)
+	if why := f.scan(context.Background(), bbActivityOptions{}).complete(); !strings.Contains(why, "pid 5000 (tailscaled)") {
+		t.Fatalf("refusal %q", why)
+	}
+}
+
+// The start times of the sessions follow the same rules of whose a process is.
+func TestSessionStartTimesReadEveryUID(t *testing.T) {
+	f := newManagerFixture(t)
+	previous := tempProcRoot
+	tempProcRoot = f.tree.dir
+	t.Cleanup(func() { tempProcRoot = previous })
+	f.write("5000/cmdline", "claude\x00")
+	for _, tc := range []struct {
+		uids []int
+		want int
+	}{{[]int{f.uid, 0, 0, 0}, 1}, {[]int{0, 0, f.uid, 0}, 1}, {[]int{f.uid + 7, 0, 0, 0}, 0}} {
+		addStatusProc(f.tree, 5000, 1, "claude", tc.uids...)
+		f.start(5000, "claude", 9000)
+		if got, err := nixSessionStartTimes([]string{"claude"}); err != nil || len(got) != tc.want {
+			t.Errorf("uids %v: %v %v, want %d sessions", tc.uids, got, err, tc.want)
+		}
+	}
+	f.write("5000/status", "Name:\tclaude\n")
+	if _, err := nixSessionStartTimes([]string{"claude"}); err == nil {
+		t.Error("a process with no owner passed")
+	}
+	f.tree.mountedAs("rw,hidepid=invisible")
+	if _, err := nixSessionStartTimes([]string{"claude"}); err == nil || !strings.Contains(err.Error(), "hides processes") {
+		t.Errorf("a /proc that hides processes passed: %v", err)
 	}
 }
 
@@ -336,11 +756,11 @@ func TestUserManagerPassesTheNixCwdRead(t *testing.T) {
 	previous := tempProcRoot
 	tempProcRoot = f.tree.dir
 	t.Cleanup(func() { tempProcRoot = previous })
-	if _, err := nixLiveCwds(nil); err != nil {
+	if _, err := nixLiveCwds(context.Background(), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	f.hidden(5000, 2804, "(sd-pam)", managerScope, 9000)
-	if _, err := nixLiveCwds(nil); err == nil || !strings.Contains(err.Error(), "5000") {
+	if _, err := nixLiveCwds(context.Background(), nil, nil); err == nil || !strings.Contains(err.Error(), "5000") {
 		t.Fatalf("a renamed service passed: %v", err)
 	}
 }
@@ -359,10 +779,17 @@ func TestUserManagerIsCheckedAgainBeforeARemoval(t *testing.T) {
 }
 
 func TestBazelBasesReapsPastTheProvenUserManagerOnly(t *testing.T) {
-	for _, second := range []bool{false, true} {
+	// The last round is a host that slept, with a false helper that honey's list
+	// names.
+	for round, second := range []bool{false, true, true} {
 		f := newManagerFixture(t)
+		name := "sleep"
+		if round == 2 {
+			name = "(sd-pam)"
+			setClock(t, sleptFor(time.Second))
+		}
 		if second {
-			f.hidden(5000, 2804, "sleep", managerScope, 9000)
+			f.hidden(5000, 2804, name, managerScope, 9000)
 		}
 		b := newBBFixture(t)
 		useFixtureProc(b, f.tree, f.uid)
@@ -370,14 +797,31 @@ func TestBazelBasesReapsPastTheProvenUserManagerOnly(t *testing.T) {
 		bbMakeBase(t, base, 4096, 30*time.Hour)
 		// The dry run says what the cycle after it does.
 		plan := b.plugin.PlanCleanup(context.Background(), LevelWarning, b.cfg, bbDiscardLogger())
-		if len(plan.Targets) != 1 || (plan.Targets[0].Action == "keep") != second || strings.Contains(strings.Join(plan.Warnings, " "), "pid 5000 (sleep)") != second {
+		if len(plan.Targets) != 1 || (plan.Targets[0].Action == "keep") != second || strings.Contains(strings.Join(plan.Warnings, " "), "pid 5000 ("+name+")") != second {
 			t.Fatalf("second=%t: plan %+v, warnings %v", second, plan.Targets, plan.Warnings)
 		}
+		// A refused cycle counts nothing as eligible, in no mode.
+		size := plan.Targets[0].Bytes
+		counts := [2]int{1, 0}
+		if second {
+			size, counts = 0, [2]int{0, 1}
+		}
+		if plan.EstimatedBytesFreed != size || plan.Metadata["eligible"] != strconv.Itoa(counts[0]) {
+			t.Fatalf("second=%t: dry run counts %d bytes, %s eligible", second, plan.EstimatedBytesFreed, plan.Metadata["eligible"])
+		}
+		b.cfg.BazelBases.Mode = config.BazelBasesModeReport
+		if got := b.plugin.Cleanup(context.Background(), LevelWarning, b.cfg, bbDiscardLogger()); got.Error != nil || got.EstimatedBytesFreed != size {
+			t.Fatalf("second=%t: report counts %d bytes, want %d (%v)", second, got.EstimatedBytesFreed, size, got.Error)
+		}
+		b.cfg.BazelBases.Mode = config.BazelBasesModeApply
 		cycle := b.run()
+		if cycle.Eligible != counts[0] || cycle.EligibleBytes != size || cycle.KeptOther != counts[1] {
+			t.Fatalf("second=%t: %d eligible with %d bytes, %d kept", second, cycle.Eligible, cycle.EligibleBytes, cycle.KeptOther)
+		}
 		if bbExists(base) != second {
 			t.Fatalf("second=%t: base exists %t, refusal %q", second, bbExists(base), cycle.Refusal)
 		}
-		if second && !strings.Contains(cycle.Refusal, "pid 5000 (sleep)") {
+		if second && !strings.Contains(cycle.Refusal, "pid 5000 ("+name+")") {
 			t.Fatalf("refusal %q", cycle.Refusal)
 		}
 		if !second && !strings.Contains(cycle.Rows[0].Reason, "nothing open in any process read, lock free, unread user manager pids [2804 2870]") {
@@ -472,7 +916,7 @@ func TestSystemManagerQuestionIgnoresTheEnvironment(t *testing.T) {
 
 // The live test: this host's real manager and helper pass, and a sleeping
 // process of this test with an unreadable descriptor table refuses beside them,
-// under its own name and under both names the proof looks for, which the scan's
+// under its own name and under each name the proofs look for, which the scan's
 // name list has as well. With
 // TINYLAND_CLEANUP_LIVE_INIT_SCOPE=1 the sleeping process, which this test
 // started, is also moved into the manager's real init.scope first.
@@ -480,8 +924,14 @@ func TestLiveSecondUnreadableProcessRefuses(t *testing.T) {
 	rec := liveUserManager(t)
 	previous := askUserManager
 	askUserManager = askSystemManager
-	t.Cleanup(func() { askUserManager = previous })
-	for _, name := range []string{"sleeper", procUserManagerName, procUserHelperName, procUserHelperListed} {
+	previousTailscaled := askTailscaledPID
+	askTailscaledPID = askTailscaled
+	t.Cleanup(func() { askUserManager, askTailscaledPID = previous, previousTailscaled })
+	setClock(t, hostClock)
+	if err := procClocksAgree(); err != nil {
+		t.Skip(err)
+	}
+	for _, name := range []string{"sleeper", procUserManagerName, procUserHelperName, procUserHelperListed, procTailscaledName} {
 		cmd := startBBHelper(t, "hidden", name)
 		pid := cmd.Process.Pid
 		if _, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid)); !errors.Is(err, os.ErrPermission) {

@@ -112,7 +112,8 @@ func TestUnreadablePodProcessBlocksOnlyWhatItMounts(t *testing.T) {
 		"no root mount":        {change: func(f *podFixture) { f.write("4242/mountinfo", "902 900 0:101 / /tmp rw - tmpfs tmpfs rw\n") }, unknown: true},
 		"empty table":          {change: func(f *podFixture) { f.write("4242/mountinfo", "") }, unknown: true},
 		"host pid namespace": {change: func(f *podFixture) {
-			f.write("4242/status", "Name:\tpause\nPPid:\t9\nNSpid:\t4242\n")
+			uid := os.Geteuid()
+			f.write("4242/status", fmt.Sprintf("Name:\tpause\nPPid:\t9\nUid:\t%d\t%d\t%d\t%d\nNSpid:\t4242\n", uid, uid, uid, uid))
 		}, unknown: true},
 		"no table of pid 1": {change: func(f *podFixture) {
 			if err := os.Remove(filepath.Join(f.proc, "1", "mountinfo")); err != nil {
@@ -194,7 +195,7 @@ func TestSessionPassesRetentionOnlyWithTheSocketTable(t *testing.T) {
 // The kernel lists the fd directory of such a process and refuses the links.
 // That is not a process with nothing open.
 func TestRefusedFdLinkIsAnUnreadableProcess(t *testing.T) {
-	proc := t.TempDir()
+	proc := newFakeProcTree(t).dir
 	d := retFakeProc(t, proc, "61", "")
 	if err := os.Symlink("/srv/x", filepath.Join(d, "fd", "3")); err != nil {
 		t.Fatal(err)
@@ -214,7 +215,7 @@ func TestRefusedFdLinkIsAnUnreadableProcess(t *testing.T) {
 
 // A process can hide its cwd alone, by changing its credentials after the open.
 func TestRefusedCwdIsAnUnreadableProcess(t *testing.T) {
-	proc := t.TempDir()
+	proc := newFakeProcTree(t).dir
 	d := retFakeProc(t, proc, "62", "")
 	denyProcReads(t, []string{d}, nil)
 	if why := bbScanProc(context.Background(), proc, -1, os.Geteuid(), bbActivityOptions{}).complete(); !strings.Contains(why, "pid 62 (bash) fd unreadable") {
@@ -246,7 +247,7 @@ func denyOnce(t *testing.T, dir string, after func()) {
 }
 
 func TestProcessThatExitsAfterARefusalDoesNotBlock(t *testing.T) {
-	proc := t.TempDir()
+	proc := newFakeProcTree(t).dir
 	d := retFakeProc(t, proc, "61", "")
 	var seen []int
 	unread, err := procRounds(context.Background(), proc, func(pid int, _ string) string {
@@ -270,7 +271,7 @@ func TestProcessThatExitsAfterARefusalDoesNotBlock(t *testing.T) {
 }
 
 func TestProcessThatTurnsReadableIsRead(t *testing.T) {
-	proc, tree := t.TempDir(), t.TempDir()
+	proc, tree := newFakeProcTree(t).dir, t.TempDir()
 	d := retFakeProc(t, proc, "61", "TMPDIR="+tree+"/a\x00")
 	denyOnce(t, d, func() {})
 	a := bbScanProc(context.Background(), proc, -1, os.Geteuid(), bbActivityOptions{Within: []string{tree}, EnvVars: retentionEnvVars})
@@ -284,7 +285,7 @@ func TestProcessThatTurnsReadableIsRead(t *testing.T) {
 
 func TestProcRoundsReportsTheParentContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	proc := t.TempDir()
+	proc := newFakeProcTree(t).dir
 	retFakeProc(t, proc, "61", "")
 	_, err := procRounds(ctx, proc, func(int, string) string { cancel(); return "unread" })
 	if !errors.Is(err, context.Canceled) {
@@ -300,7 +301,7 @@ func TestFailedLsofFallsBackToTheSocketTable(t *testing.T) {
 	if err := os.WriteFile(lsof, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	proc := t.TempDir()
+	proc := newFakeProcTree(t).dir
 	opts := bbActivityOptions{Lsof: lsof, UseLsof: true, LsofOptional: true, Within: []string{tree}}
 	scan := func() *bbActivity { return bbScanProc(context.Background(), proc, -1, os.Geteuid(), opts) }
 	if why := scan().complete(); !strings.Contains(why, "unix socket table unreadable") {

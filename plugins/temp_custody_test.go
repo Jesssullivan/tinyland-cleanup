@@ -158,7 +158,7 @@ func TestDisposableTempRootDeletesOwnedIdleFixture(t *testing.T) {
 }
 
 func TestTemporaryProcActivityCustody(t *testing.T) {
-	proc := t.TempDir()
+	proc := newFakeProcTree(t).dir
 	scan := t.TempDir()
 	root := filepath.Join(scan, "job")
 	// The root exists so it canonicalizes like the scan path (Darwin /var).
@@ -202,7 +202,22 @@ type fakeProcTree struct {
 
 func newFakeProcTree(t *testing.T) *fakeProcTree {
 	t.Helper()
-	return &fakeProcTree{t: t, dir: t.TempDir()}
+	f := &fakeProcTree{t: t, dir: t.TempDir()}
+	f.mountedAs("rw")
+	return f
+}
+
+// mountedAs gives the tree a mount table that names it as a /proc with these
+// options.
+func (f *fakeProcTree) mountedAs(options string) {
+	f.t.Helper()
+	if err := os.MkdirAll(filepath.Join(f.dir, "self"), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	line := "1 0 0:24 / " + resolvedOrSelf(f.dir) + " rw - proc proc " + options + "\n1 0 0:24 / " + f.dir + " rw - proc proc " + options + "\n"
+	if err := os.WriteFile(filepath.Join(f.dir, "self", "mountinfo"), []byte(line), 0o644); err != nil {
+		f.t.Fatal(err)
+	}
 }
 
 // add writes one process: status (ownership), stat (comm and state), an
@@ -232,6 +247,34 @@ func (f *fakeProcTree) add(pid, uid int, comm, state, cwd string, fds ...string)
 		}
 	}
 	return process
+}
+
+// fixtureTailscaledPID is the main process of tailscaled.service in these tests.
+const fixtureTailscaledPID = 2319
+
+// addTailscaled adds tailscaled as honey has it, a root child of pid 1, and its
+// process pid of an SSH session of uid.
+func (f *fakeProcTree) addTailscaled(pid, uid int, cwd string) string {
+	f.t.Helper()
+	addStatusProc(f, 1, 0, "systemd", 0)
+	addStatusProc(f, fixtureTailscaledPID, 1, "tailscaled", 0)
+	d := addStatusProc(f, pid, fixtureTailscaledPID, "tailscaled", uid)
+	if err := os.MkdirAll(filepath.Join(f.dir, "net"), 0o755); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.dir, "net", "unix"), []byte("Num RefCount Protocol Flags Type St Inode Path\n"), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	stat := fmt.Sprintf("%d (tailscaled) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 9000 0 0\n", pid)
+	if err := os.WriteFile(filepath.Join(d, "stat"), []byte(stat), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	if cwd != "" {
+		if err := os.Symlink(cwd, filepath.Join(d, "cwd")); err != nil {
+			f.t.Fatal(err)
+		}
+	}
+	return d
 }
 
 // denyProcReads makes cwd and fd reads of the given process directories fail
@@ -267,9 +310,9 @@ func denyProcReads(t *testing.T, cwd []string, fd []string) {
 	}
 }
 
-// The non-dumpable same-user processes seen on sting (tailscaled's SSH
-// incubator, the systemd user manager, (sd-pam)) and a zombie leave the
-// inventory complete; any other unreadable owned process does not.
+// A listed non-dumpable helper (tailscaled's SSH incubator on sting) and a
+// zombie leave the inventory complete; any other unreadable owned process does
+// not. The user manager needs its proof (proc_user_manager_linux_test.go).
 func TestTemporaryProcActivityUninspectableComms(t *testing.T) {
 	scan := t.TempDir()
 	held := filepath.Join(scan, "nix-shell.held")
@@ -283,14 +326,12 @@ func TestTemporaryProcActivityUninspectableComms(t *testing.T) {
 	proc := newFakeProcTree(t)
 	proc.add(100, uid, "bash", "S", filepath.Join(held, "src"))
 	unreadable := []string{
-		proc.add(200, uid, "tailscaled", "S", "/"),
-		proc.add(201, uid, "systemd", "S", "/"),
-		proc.add(202, uid, "(sd-pam)", "S", "/"),
+		proc.addTailscaled(200, uid, "/"),
 		proc.add(203, uid, "atuin", "Z", ""),
 	}
 	// An allowed comm whose cwd is readable but whose fds are not: what it
 	// exposes is still recorded.
-	allowedPartly := proc.add(204, uid, "tailscaled", "S", partly)
+	allowedPartly := proc.addTailscaled(204, uid, partly)
 	denyProcReads(t, unreadable, append(append([]string{}, unreadable...), allowedPartly))
 	okComms := config.DefaultConfig().DevArtifacts.TempUninspectableOKComms
 
@@ -478,9 +519,7 @@ func TestTempLaneReapsPastUninspectableHelpersAndKeepsHeldAndSessionRoots(t *tes
 		proc.add(10, uid, "bash", "S", filepath.Join(tmp, "nix-shell.cwd001"))
 		proc.add(11, uid, "nix", "S", "/", filepath.Join(tmp, "nix-develop-2-0", "lock"))
 		unreadable := []string{
-			proc.add(20, uid, "tailscaled", "S", "/"),
-			proc.add(21, uid, "systemd", "S", "/"),
-			proc.add(22, uid, "(sd-pam)", "S", "/"),
+			proc.addTailscaled(20, uid, "/"),
 			proc.add(23, uid, "atuin", "Z", ""),
 		}
 		if extraUnreadable != "" {

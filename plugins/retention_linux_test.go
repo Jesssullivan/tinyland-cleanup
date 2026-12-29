@@ -4,6 +4,7 @@ package plugins
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +15,9 @@ import (
 func retFakeProc(t *testing.T, root string, pid string, environ string) string {
 	t.Helper()
 	d := filepath.Join(root, pid)
+	if _, err := os.Stat(filepath.Join(root, "self", "mountinfo")); err != nil {
+		(&fakeProcTree{t: t, dir: root}).mountedAs("rw")
+	}
 	if err := os.MkdirAll(filepath.Join(d, "fd"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -21,6 +25,7 @@ func retFakeProc(t *testing.T, root string, pid string, environ string) string {
 		"cmdline": "bash\x00",
 		"stat":    pid + " (bash) S 1 1 1",
 		"environ": environ,
+		"status":  fmt.Sprintf("Name:\tbash\nPPid:\t1\nUid:\t%[1]d\t%[1]d\t%[1]d\t%[1]d\n", os.Getuid()),
 	}
 	for name, body := range files {
 		if err := os.WriteFile(filepath.Join(d, name), []byte(body), 0o644); err != nil {

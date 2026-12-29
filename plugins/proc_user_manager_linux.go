@@ -31,26 +31,34 @@ import (
 // cgroup.procs the user owns. The proof is the system manager's record of
 // user@<uid>.service, which root's pid 1 keeps, compared with what the kernel
 // says about the process.
+//
+// The same holds for the third name lab's lists carry, tailscaled: the kernel's
+// chain of parents up to the main process of tailscaled.service proves it.
 
 const (
 	// systemctlPath is where the question goes. PATH is never consulted.
 	systemctlPath = "/usr/bin/systemctl"
-	// userManagerAskTimeout bounds one question to the system manager.
-	userManagerAskTimeout = 5 * time.Second
+	// userManagerAskTries is how often a question without an answer is asked. A
+	// call takes up to 0.2 s on sting at load 150, so one that runs out of time
+	// is an accident and two are a refusal.
+	userManagerAskTries = 2
+	// procClockFit is how far the clock that counts a suspend may be ahead of the
+	// one that does not on a host that never slept, and procClockTries is how
+	// often the two are compared. A read takes under 2 us on lab's hosts, so only
+	// a preempted try is over the limit.
+	procClockFit   = int64(time.Millisecond)
+	procClockTries = 10
+	// procTailscaledDepth bounds the walk to the main process of
+	// tailscaled.service. Tailscale 1.94 and 1.102 start the SSH process from
+	// it, 1.104 from a root process between the two.
+	procTailscaledDepth = 4
 	// userManagerForkSlack is how long pid 1 may take between the fork of the
 	// main process and its own record of the start.
 	userManagerForkSlack = 10 * time.Second
-
-	procUserManagerName = "systemd"
-	procUserHelperName  = "(sd-pam)"
-	// procUserHelperListed is how the lists also spell the helper. No process
-	// of systemd has that name, so it never proves anything.
-	procUserHelperListed = "sd-pam"
 )
 
-// errUserManagerUndecided marks a doubt that says nothing against the process:
-// this host cannot make the comparison.
-var errUserManagerUndecided = errors.New("not comparable on this host")
+// userManagerAskTimeout bounds one try. Tests shorten it.
+var userManagerAskTimeout = 5 * time.Second
 
 // userManagerRecord is what the system manager says about user@<uid>.service.
 // The times are CLOCK_MONOTONIC microseconds. handoff is when the forked
@@ -66,28 +74,17 @@ var askUserManager = askSystemManager
 
 // askSystemManager asks pid 1 through systemctl on the system bus. The name
 // org.freedesktop.systemd1 there belongs to root by bus policy. The program is
-// an absolute path that only root can change, and it gets an environment of its
-// own: no PATH, LD_*, DBUS_* or SYSTEMD_* variable of this process reaches it.
+// an absolute path that only root can change.
 func askSystemManager(ctx context.Context, uid int) (userManagerRecord, error) {
 	if err := procRootOwnedProgram(systemctlPath); err != nil {
 		return userManagerRecord{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, userManagerAskTimeout)
-	defer cancel()
-	cmd := commandContext(ctx, systemctlPath, "--system", "--no-pager", "show",
-		"--property=MainPID,NotifyAccess,UID,ActiveState,ControlGroup,ExecStart,ExecMainStartTimestampMonotonic,ExecMainHandoffTimestampMonotonic",
-		fmt.Sprintf("user@%d.service", uid))
-	cmd.Env = []string{"LC_ALL=C"}
-	cmd.Dir = "/"
-	cmd.WaitDelay = time.Second
-	out, err := cmd.Output()
-	if ctx.Err() != nil {
-		return userManagerRecord{}, fmt.Errorf("the system manager did not answer: %w", ctx.Err())
-	}
+	out, err := systemManagerAnswer(ctx, fmt.Sprintf("user@%d.service", uid),
+		"MainPID,NotifyAccess,UID,ActiveState,ControlGroup,ExecStart,ExecMainStartTimestampMonotonic,ExecMainHandoffTimestampMonotonic")
 	if err != nil {
-		return userManagerRecord{}, fmt.Errorf("the system manager did not answer: %w", err)
+		return userManagerRecord{}, err
 	}
-	rec, program, err := parseUserManagerRecord(string(out), uid)
+	rec, program, err := parseUserManagerRecord(out, uid)
 	if err != nil {
 		return userManagerRecord{}, err
 	}
@@ -95,6 +92,56 @@ func askSystemManager(ctx context.Context, uid int) (userManagerRecord, error) {
 		return userManagerRecord{}, err
 	}
 	return rec, nil
+}
+
+// askTailscaledPID asks the system manager for the main process of
+// tailscaled.service. It is a variable for tests.
+var askTailscaledPID = askTailscaled
+
+func askTailscaled(ctx context.Context) (int, error) {
+	if err := procRootOwnedProgram(systemctlPath); err != nil {
+		return 0, err
+	}
+	out, err := systemManagerAnswer(ctx, "tailscaled.service", "MainPID")
+	if err != nil {
+		return 0, err
+	}
+	value, ok := strings.CutPrefix(strings.TrimSpace(out), "MainPID=")
+	pid, err := strconv.Atoi(value)
+	if !ok || err != nil || pid <= 1 {
+		return 0, errors.New("the system manager names no main process for tailscaled.service")
+	}
+	return pid, nil
+}
+
+// systemManagerAnswer asks again when a try gets no answer. An answer that is
+// not accepted is not asked for again.
+func systemManagerAnswer(ctx context.Context, unit, properties string) (string, error) {
+	for try := 1; ; try++ {
+		tryCtx, cancel := context.WithTimeout(ctx, userManagerAskTimeout)
+		out, err := runSystemctl(tryCtx, unit, properties)
+		if tryCtx.Err() != nil {
+			err = tryCtx.Err()
+		}
+		cancel()
+		if err == nil {
+			return string(out), nil
+		}
+		if try == userManagerAskTries || ctx.Err() != nil {
+			return "", fmt.Errorf("the system manager did not answer (tries: %d): %w", try, err)
+		}
+	}
+}
+
+// runSystemctl runs one question. It gets an environment of its own: no PATH,
+// LD_*, DBUS_* or SYSTEMD_* variable of this process reaches it. Tests replace
+// it.
+var runSystemctl = func(ctx context.Context, unit, properties string) ([]byte, error) {
+	cmd := commandContext(ctx, systemctlPath, "--system", "--no-pager", "show", "--property="+properties, unit)
+	cmd.Env = []string{"LC_ALL=C"}
+	cmd.Dir = "/"
+	cmd.WaitDelay = time.Second
+	return cmd.Output()
 }
 
 // parseUserManagerRecord reads `systemctl show` output. Every property must be
@@ -171,8 +218,10 @@ func procRootOwnedProgram(path string) error {
 	}
 }
 
-// procUserManager proves the two processes for one inventory. It asks the
-// system manager only when a process with one of the two names cannot be read.
+// procUserManager proves the two processes, and tailscaled's SSH processes, for
+// one inventory. It asks the system manager only when a process with one of the
+// names cannot be read. No name list passes such a process by itself
+// (procOKComms, lists), so without the proof the inventory is incomplete.
 type procUserManager struct {
 	ctx      context.Context
 	procRoot string
@@ -181,67 +230,102 @@ type procUserManager struct {
 	asked  bool
 	record userManagerRecord
 	err    error
-	passed map[int]string // pid to its start time in clock ticks
-	doubts map[int]error  // pid to why it is not proven
+	passed map[int]procPassed
+	doubts map[int]string // pid to why it is not proven
+
+	// The same for tailscaled: whether it was asked for, its main pid, and the
+	// start times of the processes that passed below it.
+	tailscaledAsked bool
+	tailscaledPID   int
+	tailscaledErr   error
+	sessions        map[int]string
+}
+
+// procPassed is what a process passed as.
+type procPassed struct {
+	name  string
+	ticks string // its start time in clock ticks
 }
 
 func newProcUserManager(ctx context.Context, procRoot string, uid int) *procUserManager {
-	return &procUserManager{ctx: ctx, procRoot: procRoot, uid: uid, passed: map[int]string{}, doubts: map[int]error{}}
+	return &procUserManager{ctx: ctx, procRoot: procRoot, uid: uid, passed: map[int]procPassed{}, doubts: map[int]string{}, sessions: map[int]string{}}
 }
 
-// passes reports whether the unreadable process in dir is the proven user
-// manager or its helper. The caller must still ask settle after its scan.
-func (m *procUserManager) passes(pid int, dir string) bool {
-	switch comm, _ := procCommState(dir); comm {
-	case procUserManagerName, procUserHelperName, procUserHelperListed:
-	default:
+// passes reports whether the unreadable process pid is the proven user manager
+// or its helper. comm is the one name the caller read and decides on. A process
+// that has another name by the time of the proof does not pass, and the next
+// round reads it again. The caller must still ask settle after its scan.
+func (m *procUserManager) passes(pid int, comm string) bool {
+	if !procUserManagerNames[comm] {
 		return false
 	}
 	if !m.asked {
 		m.asked = true
-		m.record, m.err = askUserManager(m.ctx, m.uid)
+		m.ask()
 	}
-	ticks, err := m.prove(pid)
+	ticks, err := m.prove(pid, comm)
 	if err != nil {
-		m.doubts[pid] = err
+		m.doubts[pid] = "not proven to be the user manager: " + err.Error()
 		return false
 	}
-	delete(m.doubts, pid)
-	m.passed[pid] = ticks
+	m.passed[pid] = procPassed{comm, ticks}
 	return true
 }
 
-// listed reports whether a name list passes the unreadable process in dir. An
-// entry is a name that any process can take. So for the names of the manager
-// and its helper an entry counts only where the proof cannot be made: the
-// system manager gave no usable answer, or the times are not comparable. When
-// its record says the process is neither of the two, the entry does not count.
-func (m *procUserManager) listed(ok map[string]bool, comm string, pid int, dir string) bool {
-	if !ok[comm] || m.passes(pid, dir) {
-		return ok[comm]
+// ask reads the system manager's record. Its times and the kernel's are
+// comparable only on a host that never slept, so a suspend, also one since the
+// last question, leaves no record to prove anything with.
+func (m *procUserManager) ask() {
+	m.record = userManagerRecord{}
+	if m.err = procClocksAgree(); m.err == nil {
+		m.record, m.err = askUserManager(m.ctx, m.uid)
 	}
-	doubt := m.doubts[pid]
-	return doubt == nil || m.err != nil || errors.Is(doubt, errUserManagerUndecided)
+}
+
+// lists reports whether the name list okComms passes the unreadable process pid,
+// whose name the caller read as comm. Any process can take a listed name, so
+// tailscaled passes only below the main process of tailscaled.service. The
+// caller must still ask settle after its scan.
+func (m *procUserManager) lists(okComms map[string]bool, pid int, comm string) bool {
+	delete(m.doubts, pid)
+	if !okComms[comm] || comm != procTailscaledName {
+		return okComms[comm]
+	}
+	if !m.tailscaledAsked {
+		m.tailscaledAsked = true
+		m.tailscaledPID, m.tailscaledErr = askTailscaledPID(m.ctx)
+	}
+	ticks, err := m.proveTailscaled(pid)
+	if err != nil {
+		m.doubts[pid] = "not proven to be a process of tailscaled.service: " + err.Error()
+		return false
+	}
+	m.sessions[pid] = ticks
+	return true
 }
 
 // doubt explains a refusal of a process that has one of the names.
 func (m *procUserManager) doubt(pid int) string {
-	if why := m.doubts[pid]; why != nil {
-		return "; not proven to be the user manager: " + why.Error()
+	if why := m.doubts[pid]; why != "" {
+		return "; " + why
 	}
 	return ""
 }
 
-// count is how many processes have passed.
-func (m *procUserManager) count() int { return len(m.pids()) }
+// count is how many processes have passed on a proof.
+func (m *procUserManager) count() int { return len(m.passed) + len(m.sessions) }
 
-// pids lists the processes that have passed.
+// pids lists the user manager and its helper, once they have passed.
 func (m *procUserManager) pids() []int {
 	if m == nil {
 		return nil
 	}
+	return sortedPIDs(m.passed)
+}
+
+func sortedPIDs[V any](set map[int]V) []int {
 	var out []int
-	for pid := range m.passed {
+	for pid := range set {
 		out = append(out, pid)
 	}
 	sort.Ints(out)
@@ -251,26 +335,59 @@ func (m *procUserManager) pids() []int {
 // settle repeats the question and the proof after a scan. It returns why the
 // scan may have passed another process than the one it judged, or "".
 func (m *procUserManager) settle() string {
-	if len(m.passed) == 0 {
-		return ""
+	if len(m.passed) > 0 {
+		before := m.record
+		m.ask()
+		if m.err == nil && m.record != before {
+			m.err = errors.New("the system manager's record changed")
+		}
 	}
-	before := m.record
-	m.record, m.err = askUserManager(m.ctx, m.uid)
-	if m.err == nil && m.record != before {
-		m.err = errors.New("the system manager's record changed")
+	if len(m.sessions) > 0 {
+		before := m.tailscaledPID
+		m.tailscaledPID, m.tailscaledErr = askTailscaledPID(m.ctx)
+		if m.tailscaledErr == nil && m.tailscaledPID != before {
+			m.tailscaledErr = errors.New("the main process of tailscaled.service changed")
+		}
 	}
 	return m.unchanged()
 }
 
 // unchanged repeats the proof of each passed process with the record it has.
+//
+// The manager has one helper. A start time is a clock tick, 10 ms, so a service
+// that was forked in the tick of the handoff can pass beside it. Then neither is
+// known to be the helper and both refuse.
 func (m *procUserManager) unchanged() string {
+	helper := 0
 	for _, pid := range m.pids() {
-		ticks, err := m.prove(pid)
-		if err == nil && ticks != m.passed[pid] {
+		if m.passed[pid].name != procUserHelperName {
+			continue
+		}
+		if helper != 0 {
+			return fmt.Sprintf("pid %d and pid %d both fit the user manager's one (sd-pam) helper", helper, pid)
+		}
+		helper = pid
+	}
+	for _, pid := range m.pids() {
+		was := m.passed[pid]
+		ticks, err := m.prove(pid, was.name)
+		if err == nil && ticks != was.ticks {
 			err = errors.New("its start time changed")
 		}
 		if err != nil {
 			return fmt.Sprintf("pid %d passed as the user manager and no longer does: %v", pid, err)
+		}
+	}
+	for _, pid := range sortedPIDs(m.sessions) {
+		if _, err := os.Stat(m.dir(pid)); procGone(err) {
+			continue // the SSH session ended
+		}
+		ticks, err := m.proveTailscaled(pid)
+		if err == nil && ticks != m.sessions[pid] {
+			err = errors.New("its start time changed")
+		}
+		if err != nil {
+			return fmt.Sprintf("pid %d passed as a process of tailscaled.service and no longer does: %v", pid, err)
 		}
 	}
 	return ""
@@ -278,9 +395,6 @@ func (m *procUserManager) unchanged() string {
 
 // note says which processes passed and why, for the cycle's log line.
 func (m *procUserManager) note() string {
-	if len(m.passed) == 0 {
-		return ""
-	}
 	parts := []string{}
 	for _, pid := range m.pids() {
 		if pid == m.record.mainPID {
@@ -289,33 +403,90 @@ func (m *procUserManager) note() string {
 			parts = append(parts, fmt.Sprintf("pid %d is its (sd-pam) helper, forked before the manager ran, with no children", pid))
 		}
 	}
+	for _, pid := range sortedPIDs(m.sessions) {
+		parts = append(parts, fmt.Sprintf("pid %d was started by root processes of tailscaled.service, main process pid %d", pid, m.tailscaledPID))
+	}
 	return strings.Join(parts, "; ")
 }
 
-func (m *procUserManager) prove(pid int) (string, error) {
+// proveTailscaled: every parent of pid, up to the main process of
+// tailscaled.service, is named tailscaled and runs with all four uids 0. A
+// parent is the process that forked, or for an orphan pid 1 or a subreaper of
+// the user, so no process of the user can choose a root one. What an SSH session
+// starts has the session's own process as its parent. It returns the start time
+// of pid in ticks.
+func (m *procUserManager) proveTailscaled(pid int) (string, error) {
+	if m.tailscaledErr != nil {
+		return "", m.tailscaledErr
+	}
+	st, ok := procReadStatus(m.dir(pid))
+	if !ok {
+		return "", errors.New("its status is unreadable")
+	}
+	if st.name != procTailscaledName {
+		return "", fmt.Errorf("its name is %q, not %q", st.name, procTailscaledName)
+	}
+	if !st.allUIDs(m.uid) {
+		return "", fmt.Errorf("its uids are %v", st.uids)
+	}
+	ticks := procStartTicks(m.dir(pid))
+	if ticks == "" {
+		return "", errors.New("its start time is unreadable")
+	}
+	for depth := 0; depth < procTailscaledDepth; depth++ {
+		parent := st.ppid
+		if parent <= 1 {
+			break
+		}
+		if st, ok = procReadStatus(m.dir(parent)); !ok {
+			return "", fmt.Errorf("the status of its parent, pid %d, is unreadable", parent)
+		}
+		if st.name != procTailscaledName || !st.allUIDs(0) {
+			return "", fmt.Errorf("its parent, pid %d (%s), has uids %v and is no root process named tailscaled", parent, st.name, st.uids)
+		}
+		if parent == m.tailscaledPID {
+			if st.ppid != 1 {
+				return "", fmt.Errorf("the main process of tailscaled.service, pid %d, is no child of pid 1", parent)
+			}
+			return ticks, nil
+		}
+	}
+	return "", fmt.Errorf("the main process of tailscaled.service, pid %d, is none of its parents", m.tailscaledPID)
+}
+
+// prove proves pid as what its name says it is and returns its start time.
+func (m *procUserManager) prove(pid int, name string) (string, error) {
 	switch {
 	case m.err != nil:
 		return "", m.err
-	case pid == m.record.mainPID:
-		return m.proveManager()
-	}
-	if comm, _ := procCommState(m.dir(pid)); comm == procUserManagerName {
+	case name == procUserHelperName:
+		return m.proveHelper(pid)
+	case name != procUserManagerName:
+		return "", fmt.Errorf("systemd names no process %s", name)
+	case pid != m.record.mainPID:
 		return "", fmt.Errorf("the main process of user@%d.service is pid %d", m.uid, m.record.mainPID)
 	}
-	return m.proveHelper(pid)
+	return m.proveManager()
 }
 
 // proveManager: the main pid of the unit is a child of pid 1, runs as the user
 // with all four uids, sits in the unit's init.scope and started when the system
 // manager says it did. Pid 1 keeps the pid of a child it has not reaped, and a
 // pid that was used again always has a later start.
+//
+// systemd since 256 records the start just before it forks, so the kernel's time
+// can be a clock tick later. The process hands off after the fork, so the handoff
+// time bounds it. An older systemd records the start after the fork.
+//
+// The kernel counts on the clock that runs through a suspend, the system manager
+// on the one that does not. ask compares the two first.
 func (m *procUserManager) proveManager() (string, error) {
 	start, ticks, err := m.identity(m.record.mainPID, procUserManagerName, 1)
 	if err != nil {
 		return "", err
 	}
-	if start > m.record.started || m.record.started-start > uint64(userManagerForkSlack/time.Microsecond) {
-		return "", procTimeDoubt("it started at %d us after boot, the system manager says %d", start, m.record.started)
+	if start > max(m.record.started, m.record.handoff) || start+uint64(userManagerForkSlack/time.Microsecond) < m.record.started {
+		return "", fmt.Errorf("it started at %d us after boot, the system manager says %d", start, m.record.started)
 	}
 	return ticks, nil
 }
@@ -324,7 +495,9 @@ func (m *procUserManager) proveManager() (string, error) {
 // manager, before that process executes the manager. So the helper is a child of
 // the main pid that started no later than the handoff. A user service is also a
 // child of the main pid and can take the name and the cgroup, but the manager
-// starts it after the handoff. The helper starts nothing.
+// starts it after the handoff. The helper starts nothing. Its start is not
+// rounded up to the end of its tick: honey's and bumble's real helpers would then
+// fail. unchanged refuses when two fit.
 func (m *procUserManager) proveHelper(pid int) (string, error) {
 	start, ticks, err := m.identity(pid, procUserHelperName, m.record.mainPID)
 	if err != nil {
@@ -341,32 +514,43 @@ func (m *procUserManager) proveHelper(pid int) (string, error) {
 		return "", fmt.Errorf("the main process, pid %d: %w", m.record.mainPID, err)
 	}
 	if m.record.handoff == 0 {
-		return "", fmt.Errorf("the system manager gives no handoff time to compare its start with: %w", errUserManagerUndecided)
+		return "", errors.New("the system manager gives no handoff time to compare its start with (systemd before 256)")
 	}
 	if start > m.record.handoff {
-		return "", procTimeDoubt("it started at %d us after boot, after the manager took over at %d", start, m.record.handoff)
+		return "", fmt.Errorf("it started at %d us after boot, after the manager took over at %d", start, m.record.handoff)
 	}
 	return ticks, nil
 }
 
-// procSuspended reports whether this host has slept since boot, which sets the
-// kernel's start times and the system manager's apart. Tests replace it.
-var procSuspended = func() bool {
-	var boot, mono unix.Timespec
-	if unix.ClockGettime(unix.CLOCK_BOOTTIME, &boot) != nil || unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono) != nil {
-		return false
-	}
-	return boot.Nano()-mono.Nano() > int64(time.Second)
+// procReadClock reads one clock in nanoseconds. Tests replace it.
+var procReadClock = func(id int32) (int64, error) {
+	var ts unix.Timespec
+	err := unix.ClockGettime(id, &ts)
+	return ts.Nano(), err
 }
 
-// procTimeDoubt is a start time that does not fit the record. On a host that
-// has slept that says nothing against the process.
-func procTimeDoubt(format string, args ...any) error {
-	err := fmt.Errorf(format, args...)
-	if procSuspended() {
-		return fmt.Errorf("%w; this host has been suspended: %w", err, errUserManagerUndecided)
+// procClocksAgree returns why the kernel's start times and the system manager's
+// cannot be compared, or nil. The two clocks run alike until the host sleeps;
+// from then on CLOCK_BOOTTIME is ahead by the time asleep. It is read between two
+// reads of CLOCK_MONOTONIC: the first bounds the difference from above and the
+// second from below, however long this process waits in between.
+func procClocksAgree() error {
+	for try := 0; try < procClockTries; try++ {
+		var at [3]int64
+		for i, id := range []int32{unix.CLOCK_MONOTONIC, unix.CLOCK_BOOTTIME, unix.CLOCK_MONOTONIC} {
+			var err error
+			if at[i], err = procReadClock(id); err != nil {
+				return fmt.Errorf("it is not known whether this host has been suspended: %w", err)
+			}
+		}
+		if ahead := at[1] - at[0]; ahead >= 0 && ahead <= procClockFit {
+			return nil
+		}
+		if least := at[1] - at[2]; least > procClockFit {
+			return fmt.Errorf("this host has been suspended for at least %s since boot, so its two clocks differ", time.Duration(least))
+		}
 	}
-	return err
+	return errors.New("it is not known whether this host has been suspended: its two clocks were never read close enough together")
 }
 
 func (m *procUserManager) dir(pid int) string {
@@ -375,10 +559,6 @@ func (m *procUserManager) dir(pid int) string {
 
 // identity checks what both processes share and returns the start time in
 // microseconds after boot, rounded down to a clock tick, and in ticks.
-//
-// The kernel counts it on the clock that runs through a suspend, the system
-// manager on the one that does not. A manager that started after a suspend
-// therefore fails, which keeps everything.
 func (m *procUserManager) identity(pid int, name string, parent int) (uint64, string, error) {
 	d := m.dir(pid)
 	st, ok := procReadStatus(d)

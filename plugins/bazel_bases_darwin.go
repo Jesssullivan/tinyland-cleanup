@@ -67,7 +67,7 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 		if pid <= 0 || pid == self {
 			continue
 		}
-		if kp.Eproc.Ucred.Uid == uid {
+		if darwinOurs(&kp, uid) {
 			own = append(own, bbOwnProc{pid: pid, comm: darwinComm(kp.Proc.P_comm[:]), zombie: kp.Proc.P_stat == darwinSZOMB})
 		}
 		argv, err := nixProcessArgv(pid)
@@ -94,7 +94,7 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 	}
 	bbLsofIndex(ctx, a, opts)
 	if opts.RequireLsofSameUser && a.lsofError == "" {
-		a.incomplete = append(a.incomplete, bbLsofMissingOwn(a.lsofPids, own, procCommSet(opts.OKComms), darwinPidAlive)...)
+		a.incomplete = append(a.incomplete, bbLsofMissingOwn(a.lsofPids, own, procOKComms(opts.OKComms), darwinPidAlive)...)
 	}
 	return a
 }

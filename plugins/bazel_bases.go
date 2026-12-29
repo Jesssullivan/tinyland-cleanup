@@ -182,6 +182,9 @@ type bbActivity struct {
 	reach []bbReach
 	// manager proves the user manager and its helper (Linux; nil elsewhere).
 	manager *procUserManager
+	// here names the folder of a scanned tree behind a path of a second mount on
+	// this host (Linux; nil elsewhere).
+	here func(path string) []string
 	// scope collects refusals for the cycle's report.
 	scope     *RunScope
 	lsofError string
@@ -249,6 +252,17 @@ func (a *bbActivity) index(path, why string, within []string) {
 	}
 }
 
+// indexHere is index for a path of this host, which may lead through a second
+// mount of a tree.
+func (a *bbActivity) indexHere(path, why string, within []string) {
+	a.index(path, why, within)
+	if a.here != nil {
+		for _, p := range a.here(path) {
+			a.index(p, why+", which is "+p+" here", within)
+		}
+	}
+}
+
 // indexer is index bound to the trees of one scan.
 func (a *bbActivity) indexer(within []string) func(path, why string) {
 	return func(path, why string) { a.index(path, why, within) }
@@ -277,9 +291,12 @@ func (a *bbActivity) blockers(target string) []string {
 		}
 		named := false
 		for _, ob := range bbCmdlineOutputBases(p.cmdline) {
-			if r := resolvedOrSelf(ob); r == real || bbUnder(r, real) {
-				named = true
-				break
+			paths := []string{resolvedOrSelf(ob)}
+			if a.here != nil {
+				paths = append(paths, a.here(paths[0])...)
+			}
+			for _, r := range paths {
+				named = named || r == real || bbUnder(r, real)
 			}
 		}
 		if named {
@@ -1176,18 +1193,21 @@ func (p *BazelBasesPlugin) run(ctx context.Context, pol *bbPolicy, apply bool, l
 		}
 	}
 	bbOrder(eligible, usageByDev)
-	cycle.Eligible = len(eligible)
-	for _, row := range eligible {
-		cycle.EligibleBytes += row.Bytes + row.SiblingBytes
-	}
 
 	// A report and a dry run say what an apply cycle would do, so an incomplete
-	// inventory keeps every base there too (TIN-7495).
+	// inventory keeps every base there too, and none counts as eligible
+	// (TIN-7495).
 	if refusal := activity.complete(); refusal != "" {
 		cycle.Refusal = refusal + "; nothing removed"
 		for _, row := range eligible {
 			row.Decision, row.Reason = "keep", cycle.Refusal
+			cycle.KeptOther++
 		}
+		eligible = nil
+	}
+	cycle.Eligible = len(eligible)
+	for _, row := range eligible {
+		cycle.EligibleBytes += row.Bytes + row.SiblingBytes
 	}
 	if apply {
 		p.apply(ctx, pol, cycle, eligible, usageByDev, pressureByDev, deadline, opts, logger)

@@ -134,6 +134,6 @@ func bbLsofIndex(ctx context.Context, a *bbActivity, opts bbActivityOptions) {
 		if skip || !strings.HasPrefix(line, "n/") {
 			continue
 		}
-		a.index(line[1:], "lsof lists "+line[1:], opts.Within)
+		a.indexHere(line[1:], "lsof lists "+line[1:], opts.Within)
 	}
 }
