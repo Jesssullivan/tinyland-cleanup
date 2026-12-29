@@ -31,6 +31,18 @@ type managerFixture struct {
 
 const managerScope = "/init.scope"
 
+// The other tests of this package have /proc trees of their own. They must not
+// be judged by the record of the host they run on.
+func init() {
+	askUserManager = func(context.Context, int) (userManagerRecord, error) {
+		return userManagerRecord{}, errors.New("tests ask no system manager")
+	}
+	procSuspended = func() bool { return false }
+}
+
+// managerNames are the names lab's lists carry for the two processes.
+var managerNames = []string{"tailscaled", procUserManagerName, procUserHelperName, procUserHelperListed}
+
 func newManagerFixture(t *testing.T) *managerFixture {
 	t.Helper()
 	procRoundDelayForTest(t)
@@ -249,6 +261,53 @@ func TestUserManagerLiesRefuse(t *testing.T) {
 	}
 }
 
+// A list entry is a name any process can take. While the system manager's record
+// answers, an entry for the manager or its helper passes no other process.
+func TestNameListsPassNoFalseUserManager(t *testing.T) {
+	for name, tc := range map[string]struct {
+		pid, ppid int
+		comm      string
+		ticks     int
+		change    func(f *managerFixture)
+		passes    bool
+	}{
+		"a service named systemd":                  {5000, 2804, "systemd", 9000, nil, false},
+		"a service named (sd-pam)":                 {5000, 2804, "(sd-pam)", 9000, nil, false},
+		"a service named sd-pam":                   {5000, 2804, "sd-pam", 9000, nil, false},
+		"an orphan of pid 1 named (sd-pam)":        {5000, 1, "(sd-pam)", 2501, nil, false},
+		"another listed name":                      {5000, 2804, "tailscaled", 9000, nil, true},
+		"no answer":                                {5000, 2804, "(sd-pam)", 9000, func(f *managerFixture) { f.err = errors.New("none") }, true},
+		"no handoff time":                          {5000, 2804, "(sd-pam)", 9000, func(f *managerFixture) { f.record.handoff = 0 }, true},
+		"a host that slept":                        {5000, 2804, "(sd-pam)", 9000, func(*managerFixture) { procSuspended = func() bool { return true } }, true},
+		"a host that slept, a child of another":    {5000, 3336, "(sd-pam)", 9000, func(*managerFixture) { procSuspended = func() bool { return true } }, false},
+		"a host that slept, a second main process": {5000, 1, "systemd", 9000, func(*managerFixture) { procSuspended = func() bool { return true } }, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newManagerFixture(t)
+			t.Cleanup(func() { procSuspended = func() bool { return false } })
+			f.hidden(tc.pid, tc.ppid, tc.comm, managerScope, tc.ticks)
+			if tc.change != nil {
+				tc.change(f)
+			}
+			why := f.scan(context.Background(), bbActivityOptions{OKComms: managerNames}).complete()
+			_, err := temporaryRootActivityFromProc(context.Background(), f.tree.dir, []string{t.TempDir()}, t.TempDir(), managerNames, nil)
+			if tc.passes {
+				if why != "" || err != nil {
+					t.Fatalf("refused: %q, temp lane %v", why, err)
+				}
+				return
+			}
+			want := fmt.Sprintf("pid %d (%s)", tc.pid, tc.comm)
+			if !strings.Contains(why, ": "+want) || !strings.Contains(why, "not proven") {
+				t.Errorf("refusal %q", why)
+			}
+			if err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("temp lane: %v", err)
+			}
+		})
+	}
+}
+
 // What the manager holds for a .socket unit shows in the kernel's table only.
 func TestUserManagersBoundSocketHoldsItsTree(t *testing.T) {
 	f := newManagerFixture(t)
@@ -309,6 +368,11 @@ func TestBazelBasesReapsPastTheProvenUserManagerOnly(t *testing.T) {
 		useFixtureProc(b, f.tree, f.uid)
 		base := filepath.Join(b.root, "a", "out")
 		bbMakeBase(t, base, 4096, 30*time.Hour)
+		// The dry run says what the cycle after it does.
+		plan := b.plugin.PlanCleanup(context.Background(), LevelWarning, b.cfg, bbDiscardLogger())
+		if len(plan.Targets) != 1 || (plan.Targets[0].Action == "keep") != second || strings.Contains(strings.Join(plan.Warnings, " "), "pid 5000 (sleep)") != second {
+			t.Fatalf("second=%t: plan %+v, warnings %v", second, plan.Targets, plan.Warnings)
+		}
 		cycle := b.run()
 		if bbExists(base) != second {
 			t.Fatalf("second=%t: base exists %t, refusal %q", second, bbExists(base), cycle.Refusal)
@@ -324,6 +388,7 @@ func TestBazelBasesReapsPastTheProvenUserManagerOnly(t *testing.T) {
 
 func TestParseUserManagerRecord(t *testing.T) {
 	const good = `MainPID=2804
+NotifyAccess=main
 UID=1000
 ActiveState=active
 ControlGroup=/user.slice/user-1000.slice/user@1000.service
@@ -340,6 +405,7 @@ ExecMainHandoffTimestampMonotonic=25010977
 	}
 	for _, change := range [][2]string{
 		{"MainPID=2804", "MainPID=0"}, {"MainPID=2804", "MainPID=1"}, {"MainPID=2804\n", ""}, {"MainPID=2804", "MainPID=2804\nMainPID=5"},
+		{"NotifyAccess=main", "NotifyAccess=all"}, {"NotifyAccess=main", "NotifyAccess=exec"}, {"NotifyAccess=main\n", ""},
 		{"UID=1000", "UID=1001"}, {"=active", "=deactivating"}, {"=active", "=inactive"},
 		{"Monotonic=24965106", "Monotonic=0"}, {"=25010977", "=soon"},
 		{"path=/usr/lib/systemd/systemd ;", "path=/home/jess/other ;"}, {"ControlGroup=/user", "ControlGroup=user"},
@@ -406,12 +472,16 @@ func TestSystemManagerQuestionIgnoresTheEnvironment(t *testing.T) {
 
 // The live test: this host's real manager and helper pass, and a sleeping
 // process of this test with an unreadable descriptor table refuses beside them,
-// under its own name and under both names the proof looks for. With
+// under its own name and under both names the proof looks for, which the scan's
+// name list has as well. With
 // TINYLAND_CLEANUP_LIVE_INIT_SCOPE=1 the sleeping process, which this test
 // started, is also moved into the manager's real init.scope first.
 func TestLiveSecondUnreadableProcessRefuses(t *testing.T) {
 	rec := liveUserManager(t)
-	for _, name := range []string{"sleeper", procUserManagerName, procUserHelperName} {
+	previous := askUserManager
+	askUserManager = askSystemManager
+	t.Cleanup(func() { askUserManager = previous })
+	for _, name := range []string{"sleeper", procUserManagerName, procUserHelperName, procUserHelperListed} {
 		cmd := startBBHelper(t, "hidden", name)
 		pid := cmd.Process.Pid
 		if _, err := os.Readlink(fmt.Sprintf("/proc/%d/cwd", pid)); !errors.Is(err, os.ErrPermission) {
@@ -428,7 +498,7 @@ func TestLiveSecondUnreadableProcessRefuses(t *testing.T) {
 				t.Fatalf("the process is in %q", unit)
 			}
 		}
-		a := bbScanProc(context.Background(), "/proc", os.Getpid(), os.Getuid(), bbActivityOptions{SkipSSHDSessions: true, Within: []string{t.TempDir()}})
+		a := bbScanProc(context.Background(), "/proc", os.Getpid(), os.Getuid(), bbActivityOptions{SkipSSHDSessions: true, OKComms: managerNames, Within: []string{t.TempDir()}})
 		if a.complete() == "" {
 			t.Fatalf("%s in %s: the inventory is complete", name, scope)
 		}

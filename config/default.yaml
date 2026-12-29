@@ -402,6 +402,7 @@ home_lanes:
 agent_session:
   extra_paths: []           # added to the compiled TIN-5268 deny set
   bazel_base_carveouts: []  # globs under a denied tree whose structural bases bazel_bases alone may remove
+  keep_sandbox_package_links: false  # true: a package's own .claude in a Bazel sandbox keeps its tree, as in 0.5.5
 
 # Bazel output base and cache review settings
 bazel:

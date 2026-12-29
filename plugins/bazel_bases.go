@@ -1181,8 +1181,16 @@ func (p *BazelBasesPlugin) run(ctx context.Context, pol *bbPolicy, apply bool, l
 		cycle.EligibleBytes += row.Bytes + row.SiblingBytes
 	}
 
+	// A report and a dry run say what an apply cycle would do, so an incomplete
+	// inventory keeps every base there too (TIN-7495).
+	if refusal := activity.complete(); refusal != "" {
+		cycle.Refusal = refusal + "; nothing removed"
+		for _, row := range eligible {
+			row.Decision, row.Reason = "keep", cycle.Refusal
+		}
+	}
 	if apply {
-		p.apply(ctx, pol, cycle, eligible, activity, usageByDev, pressureByDev, deadline, opts, logger)
+		p.apply(ctx, pol, cycle, eligible, usageByDev, pressureByDev, deadline, opts, logger)
 	}
 	for dev, pressed := range pressureByDev {
 		if !apply {
@@ -1274,15 +1282,8 @@ func bbOrder(rows []*bbRow, usage map[uint64]bbUsage) {
 }
 
 func (p *BazelBasesPlugin) apply(ctx context.Context, pol *bbPolicy, cycle *bbCycle, eligible []*bbRow,
-	activity *bbActivity, usage map[uint64]bbUsage, pressure map[uint64]bool, deadline time.Time,
+	usage map[uint64]bbUsage, pressure map[uint64]bool, deadline time.Time,
 	opts bbActivityOptions, logger *slog.Logger) {
-	if refusal := activity.complete(); refusal != "" {
-		cycle.Refusal = refusal + "; nothing removed"
-		for _, row := range eligible {
-			row.Decision, row.Reason = "keep", cycle.Refusal
-		}
-		return
-	}
 	if cycle.Refusal != "" {
 		return
 	}

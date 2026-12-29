@@ -13,6 +13,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // proc_user_manager_linux.go proves which two unreadable processes are the
@@ -41,7 +43,14 @@ const (
 
 	procUserManagerName = "systemd"
 	procUserHelperName  = "(sd-pam)"
+	// procUserHelperListed is how the lists also spell the helper. No process
+	// of systemd has that name, so it never proves anything.
+	procUserHelperListed = "sd-pam"
 )
+
+// errUserManagerUndecided marks a doubt that says nothing against the process:
+// this host cannot make the comparison.
+var errUserManagerUndecided = errors.New("not comparable on this host")
 
 // userManagerRecord is what the system manager says about user@<uid>.service.
 // The times are CLOCK_MONOTONIC microseconds. handoff is when the forked
@@ -66,7 +75,7 @@ func askSystemManager(ctx context.Context, uid int) (userManagerRecord, error) {
 	ctx, cancel := context.WithTimeout(ctx, userManagerAskTimeout)
 	defer cancel()
 	cmd := commandContext(ctx, systemctlPath, "--system", "--no-pager", "show",
-		"--property=MainPID,UID,ActiveState,ControlGroup,ExecStart,ExecMainStartTimestampMonotonic,ExecMainHandoffTimestampMonotonic",
+		"--property=MainPID,NotifyAccess,UID,ActiveState,ControlGroup,ExecStart,ExecMainStartTimestampMonotonic,ExecMainHandoffTimestampMonotonic",
 		fmt.Sprintf("user@%d.service", uid))
 	cmd.Env = []string{"LC_ALL=C"}
 	cmd.Dir = "/"
@@ -107,6 +116,11 @@ func parseUserManagerRecord(out string, uid int) (userManagerRecord, string, err
 	}
 	if props["UID"] != strconv.Itoa(uid) {
 		return rec, "", fmt.Errorf("the system manager says %s runs as uid %q", unit, props["UID"])
+	}
+	// With any other value a process of the unit, which is every process of the
+	// user's services, may tell the system manager another main pid.
+	if a := props["NotifyAccess"]; a != "main" && a != "none" {
+		return rec, "", fmt.Errorf("%s takes its main process from others (NotifyAccess %q)", unit, a)
 	}
 	pid, err := strconv.Atoi(props["MainPID"])
 	if err != nil || pid <= 1 {
@@ -168,17 +182,19 @@ type procUserManager struct {
 	record userManagerRecord
 	err    error
 	passed map[int]string // pid to its start time in clock ticks
-	doubts map[int]string // pid to why it is not proven
+	doubts map[int]error  // pid to why it is not proven
 }
 
 func newProcUserManager(ctx context.Context, procRoot string, uid int) *procUserManager {
-	return &procUserManager{ctx: ctx, procRoot: procRoot, uid: uid, passed: map[int]string{}, doubts: map[int]string{}}
+	return &procUserManager{ctx: ctx, procRoot: procRoot, uid: uid, passed: map[int]string{}, doubts: map[int]error{}}
 }
 
 // passes reports whether the unreadable process in dir is the proven user
 // manager or its helper. The caller must still ask settle after its scan.
 func (m *procUserManager) passes(pid int, dir string) bool {
-	if comm, _ := procCommState(dir); comm != procUserManagerName && comm != procUserHelperName {
+	switch comm, _ := procCommState(dir); comm {
+	case procUserManagerName, procUserHelperName, procUserHelperListed:
+	default:
 		return false
 	}
 	if !m.asked {
@@ -187,7 +203,7 @@ func (m *procUserManager) passes(pid int, dir string) bool {
 	}
 	ticks, err := m.prove(pid)
 	if err != nil {
-		m.doubts[pid] = err.Error()
+		m.doubts[pid] = err
 		return false
 	}
 	delete(m.doubts, pid)
@@ -195,10 +211,23 @@ func (m *procUserManager) passes(pid int, dir string) bool {
 	return true
 }
 
-// doubt explains a refusal of a process that has one of the two names.
+// listed reports whether a name list passes the unreadable process in dir. An
+// entry is a name that any process can take. So for the names of the manager
+// and its helper an entry counts only where the proof cannot be made: the
+// system manager gave no usable answer, or the times are not comparable. When
+// its record says the process is neither of the two, the entry does not count.
+func (m *procUserManager) listed(ok map[string]bool, comm string, pid int, dir string) bool {
+	if !ok[comm] || m.passes(pid, dir) {
+		return ok[comm]
+	}
+	doubt := m.doubts[pid]
+	return doubt == nil || m.err != nil || errors.Is(doubt, errUserManagerUndecided)
+}
+
+// doubt explains a refusal of a process that has one of the names.
 func (m *procUserManager) doubt(pid int) string {
-	if why := m.doubts[pid]; why != "" {
-		return "; not proven to be the user manager: " + why
+	if why := m.doubts[pid]; why != nil {
+		return "; not proven to be the user manager: " + why.Error()
 	}
 	return ""
 }
@@ -286,7 +315,7 @@ func (m *procUserManager) proveManager() (string, error) {
 		return "", err
 	}
 	if start > m.record.started || m.record.started-start > uint64(userManagerForkSlack/time.Microsecond) {
-		return "", fmt.Errorf("it started at %d us after boot, the system manager says %d", start, m.record.started)
+		return "", procTimeDoubt("it started at %d us after boot, the system manager says %d", start, m.record.started)
 	}
 	return ticks, nil
 }
@@ -297,18 +326,9 @@ func (m *procUserManager) proveManager() (string, error) {
 // child of the main pid and can take the name and the cgroup, but the manager
 // starts it after the handoff. The helper starts nothing.
 func (m *procUserManager) proveHelper(pid int) (string, error) {
-	if _, err := m.proveManager(); err != nil {
-		return "", fmt.Errorf("the main process, pid %d: %w", m.record.mainPID, err)
-	}
 	start, ticks, err := m.identity(pid, procUserHelperName, m.record.mainPID)
 	if err != nil {
 		return "", err
-	}
-	if m.record.handoff == 0 {
-		return "", errors.New("the system manager gives no handoff time to compare its start with")
-	}
-	if start > m.record.handoff {
-		return "", fmt.Errorf("it started at %d us after boot, after the manager took over at %d", start, m.record.handoff)
 	}
 	children, err := procHasChildren(m.dir(pid))
 	if err != nil {
@@ -317,7 +337,36 @@ func (m *procUserManager) proveHelper(pid int) (string, error) {
 	if children {
 		return "", errors.New("it has children")
 	}
+	if _, err := m.proveManager(); err != nil {
+		return "", fmt.Errorf("the main process, pid %d: %w", m.record.mainPID, err)
+	}
+	if m.record.handoff == 0 {
+		return "", fmt.Errorf("the system manager gives no handoff time to compare its start with: %w", errUserManagerUndecided)
+	}
+	if start > m.record.handoff {
+		return "", procTimeDoubt("it started at %d us after boot, after the manager took over at %d", start, m.record.handoff)
+	}
 	return ticks, nil
+}
+
+// procSuspended reports whether this host has slept since boot, which sets the
+// kernel's start times and the system manager's apart. Tests replace it.
+var procSuspended = func() bool {
+	var boot, mono unix.Timespec
+	if unix.ClockGettime(unix.CLOCK_BOOTTIME, &boot) != nil || unix.ClockGettime(unix.CLOCK_MONOTONIC, &mono) != nil {
+		return false
+	}
+	return boot.Nano()-mono.Nano() > int64(time.Second)
+}
+
+// procTimeDoubt is a start time that does not fit the record. On a host that
+// has slept that says nothing against the process.
+func procTimeDoubt(format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	if procSuspended() {
+		return fmt.Errorf("%w; this host has been suspended: %w", err, errUserManagerUndecided)
+	}
+	return err
 }
 
 func (m *procUserManager) dir(pid int) string {

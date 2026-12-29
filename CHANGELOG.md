@@ -14,11 +14,22 @@ All notable changes to this project will be documented in this file.
   December 28, 2026. The manager and its `(sd-pam)` helper now pass in every
   lane when the system manager's own record of `user@<uid>.service` proves them.
   A name, a control group or a pid alone proves nothing, and any other
-  unreadable process still refuses. See
+  unreadable process still refuses. That holds for an entry `systemd`,
+  `(sd-pam)` or `sd-pam` in a name list too: it passes no process that the
+  record rules out. See
   [Configuration](docs/configuration.md#user-manager-proof).
+
+- **A `bazel_bases` dry run and report say when the process inventory was
+  incomplete (TIN-7495).** They listed bases as `delete_output_base` in a state
+  in which an apply cycle refuses and removes nothing. They now keep each base
+  with that reason.
 
 ### Added
 
+- **`agent_session.keep_sandbox_package_links` (TIN-7495).** 0.5.6 no longer
+  counts an npm package's own `.claude` in a Bazel sandbox as session data, so
+  idle output bases that 0.5.5 kept can go. A host that may take no new kind of
+  removal sets this to `true` and keeps them. The default is `false`.
 - **A refusal shows at the end of its cycle.** One warning,
   `cleanup cycle refused removals: a process inventory was incomplete`, names
   each plugin and the pid and reason. The cycle report carries the same in

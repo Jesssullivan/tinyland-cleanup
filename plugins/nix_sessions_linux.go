@@ -143,7 +143,7 @@ func nixLiveCwds(okComms []string) ([]string, error) {
 				continue // exited
 			}
 			pid, _ := strconv.Atoi(filepath.Base(dir))
-			if comm, state := procCommState(dir); manager.passes(pid, dir) || ok[comm] || state == "Z" {
+			if comm, state := procCommState(dir); manager.passes(pid, dir) || manager.listed(ok, comm, pid, dir) || state == "Z" {
 				continue
 			}
 			return nil, errors.New("cannot read the cwd of " + dir + manager.doubt(pid))

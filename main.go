@@ -177,6 +177,8 @@ func main() {
 		os.Exit(2)
 	}
 
+	plugins.KeepSandboxPackageLinks(cfg.AgentSession.KeepSandboxPackageLinks)
+
 	// Create plugin registry and register all plugins.
 	registry := plugins.NewRegistry()
 	registerPlugins(registry)

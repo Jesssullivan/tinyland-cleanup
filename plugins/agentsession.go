@@ -28,6 +28,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 )
 
 // agentSessionHomeRelative are denied trees relative to $HOME. A "*" matches
@@ -512,6 +513,14 @@ func agentSessionPackageCopy(path string) bool {
 		(bbIsRegular(filepath.Join(pkg, "package.json")) || agentSessionSandboxLinks(path))
 }
 
+// keepSandboxPackageLinks is agent_session.keep_sandbox_package_links. Every
+// lane asks isAgentSessionDir with a path only, so the setting is one for the
+// process.
+var keepSandboxPackageLinks atomic.Bool
+
+// KeepSandboxPackageLinks sets whether agentSessionSandboxLinks is off.
+func KeepSandboxPackageLinks(keep bool) { keepSandboxPackageLinks.Store(keep) }
+
 // agentSessionSandboxLinks reports a package copy that Bazel's symlink sandbox
 // laid out: path is <base>/sandbox/.../execroot/.../<pkg>/<name> in an output
 // base (bbHasOutputBaseLayout, server directory or not), and the package.json and
@@ -521,6 +530,9 @@ func agentSessionPackageCopy(path string) bool {
 // holds no data of its own. One regular file, or a link anywhere else, and it
 // is not a mirror.
 func agentSessionSandboxLinks(path string) bool {
+	if keepSandboxPackageLinks.Load() {
+		return false
+	}
 	base := ""
 	for q := filepath.Dir(path); q != "/" && q != "."; q = filepath.Dir(q) {
 		if filepath.Base(q) == "sandbox" && bbHasOutputBaseLayout(filepath.Dir(q), "execroot", "external") {

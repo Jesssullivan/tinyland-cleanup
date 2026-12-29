@@ -975,7 +975,7 @@ func TestBazelBasesApplyMeasuresUnmeasuredRowAndKeepsSessionData(t *testing.T) {
 	}
 	row := &bbRow{Path: base, Root: f.root, Decision: "eligible", window: 12 * time.Hour, normal: 12 * time.Hour}
 	cycle := &bbCycle{}
-	f.plugin.apply(context.Background(), pol, cycle, []*bbRow{row}, newBBActivity(), map[uint64]bbUsage{},
+	f.plugin.apply(context.Background(), pol, cycle, []*bbRow{row}, map[uint64]bbUsage{},
 		map[uint64]bool{}, time.Now().Add(time.Minute), bbActivityOptions{}, bbDiscardLogger())
 	if !bbExists(session) {
 		t.Fatal("apply removed an unmeasured base holding .pi data (TIN-5268)")

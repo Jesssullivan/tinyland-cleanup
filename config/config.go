@@ -907,6 +907,10 @@ type AgentSessionConfig struct {
 	// output roots under CODEX_HOME, R-C620). Nothing else under them is ever
 	// touched, and no other plugin honours them.
 	BazelBaseCarveouts []string `yaml:"bazel_base_carveouts"`
+	// KeepSandboxPackageLinks keeps a tree with an npm package's own .claude
+	// in a Bazel sandbox, as 0.5.5 did. Without it such a folder of links is no
+	// session data (0.5.6). For a host that may not remove such trees yet.
+	KeepSandboxPackageLinks bool `yaml:"keep_sandbox_package_links"`
 }
 
 // ValidatePruneByUse checks podman.prune_by_use. A value other than off,

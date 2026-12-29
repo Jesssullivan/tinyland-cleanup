@@ -243,7 +243,7 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 		// could not be read: "" leaves the inventory complete.
 		uninspectable := func(what string) string {
 			comm, state := procCommState(process)
-			if state == "Z" || manager.passes(pid, process) || ok[comm] {
+			if state == "Z" || manager.passes(pid, process) || manager.listed(ok, comm, pid, process) {
 				return ""
 			}
 			unit, known := procUserUnit(process, uid)

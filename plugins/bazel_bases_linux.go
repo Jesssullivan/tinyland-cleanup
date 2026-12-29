@@ -85,7 +85,8 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 // read for an instant.
 //
 // The systemd user manager and its helper pass in every lane when the system
-// manager's record proves them (procUserManager), whatever the lists say. What
+// manager's record proves them (procUserManager), whatever the lists say. A
+// listed name of theirs passes no other process while that record answers. What
 // they hold stays unread, but for the sockets they could have bound: those are
 // in the kernel's table, which is then read.
 func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActivityOptions) *bbActivity {
@@ -234,7 +235,7 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 				return fmt.Sprintf("pid %d mount table unreadable: %v", pid, nsErr)
 			}
 			return ""
-		case state == "Z" || okComms[comm]:
+		case state == "Z" || a.manager.listed(okComms, comm, pid, d):
 			return ""
 		case inUnit && okUnits[unit]:
 			return ""
@@ -426,7 +427,7 @@ func bbIndexProcEnviron(a *bbActivity, index func(path, why string), procRoot, d
 		}
 		comm, state := procCommState(d)
 		unit, inUnit := procUserUnit(d, uid)
-		if state == "Z" || okComms[comm] || (inUnit && okUnits[unit]) || a.indexPod(procRoot, d, pid, comm, opts.Within) {
+		if state == "Z" || a.manager.listed(okComms, comm, pid, d) || (inUnit && okUnits[unit]) || a.indexPod(procRoot, d, pid, comm, opts.Within) {
 			return ""
 		}
 		return fmt.Sprintf("pid %d (%s) environment unreadable: %v", pid, comm, err)

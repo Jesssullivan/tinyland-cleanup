@@ -510,7 +510,8 @@ root can change.
 
 The manager is proven when all of this holds:
 
-- its pid is the unit's `MainPID`, the unit is active and runs as this user;
+- its pid is the unit's `MainPID`, the unit is active, runs as this user and
+  lets no other process name its main pid (`NotifyAccess=main`);
 - its parent is pid 1, its name is `systemd` and all its uids are this user;
 - its control group is `init.scope` of that unit;
 - its start time in `/proc/<pid>/stat` is no later than
@@ -538,9 +539,12 @@ base, and an eligible row lists the proven pids in `user_manager_pids`. Files
 that a service stored with the manager (`FileDescriptorStoreMax=`)
 are not seen.
 
-The name lists (`uninspectable_ok_comms` and its kin) apply as before to a
-process that is not proven. An entry `systemd` or `(sd-pam)` there passes any
-process that takes the name, and this proof makes both entries unnecessary.
+The name lists (`uninspectable_ok_comms` and its kin) apply as before to every
+other name. An entry `systemd`, `(sd-pam)` or `sd-pam` is a name any process can
+take, so it passes no process that the system manager's record rules out. It
+still counts where the proof cannot be made: `systemctl` gives no usable answer,
+systemd gives no handoff time, or only the start time does not fit on a machine
+that has been suspended. The unit lists apply as before.
 
 ### Cycle refusals
 
