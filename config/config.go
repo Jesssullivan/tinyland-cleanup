@@ -1277,10 +1277,10 @@ type DevArtifactsConfig struct {
 	// TempUninspectableOKComms are command names (/proc/<pid>/stat comm) of
 	// this user's processes whose cwd or open files may be unreadable without
 	// making the temp lane's activity inventory incomplete. Any other owned
-	// process that cannot be read still protects every temp root. Zombies are
-	// always ignored. The rule for the systemd and tailscaled names is that of
-	// bazel_bases.uninspectable_ok_comms. Linux only: Darwin uses lsof, which
-	// has no such gap.
+	// process that cannot be read still protects every temp root. A zombie is
+	// ignored once all its threads have ended. The rule for the systemd and
+	// tailscaled names is that of bazel_bases.uninspectable_ok_comms. Linux
+	// only: Darwin uses lsof, which has no such gap.
 	TempUninspectableOKComms []string `yaml:"temp_uninspectable_ok_comms"`
 	// TempUninspectableOKUnits are systemd user units (the last segment of
 	// /proc/<pid>/cgroup under this user's manager, such as

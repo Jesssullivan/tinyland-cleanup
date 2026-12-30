@@ -79,6 +79,9 @@ type RetentionTmpAgentsConfig struct {
 	// TIN-5770 2026-12-17). It needs max_age of at least 24h. The pressure
 	// pass ignores it. Every other fixture rule still applies.
 	FixtureReposWithRemote bool `yaml:"fixture_repos_with_remote"`
+	// KeepFixturesWithoutConfig keeps a tree with a .git that has no config
+	// file, as 0.5.5 did, in both passes (default false; TIN-7495).
+	KeepFixturesWithoutConfig bool `yaml:"keep_fixtures_without_config"`
 	// Pressure is the fill-gated pass (A-084, A-095, TIN-5770). Off by
 	// default.
 	Pressure RetentionTmpAgentsPressureConfig `yaml:"pressure"`

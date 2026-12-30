@@ -136,7 +136,8 @@ func (n *procNamespaces) translate(mounts []procMount, path string) []string {
 
 // table returns the mounts of the process in d (/proc/<pid>) that its paths must
 // be translated by, or nil when it has none (exited, zombie, kernel thread). In
-// this daemon's namespace those are the second mounts of a tree. An error means
+// this daemon's namespace those are the second mounts of a tree. A process whose
+// first thread has ended is read through another one. An error means
 // its table could not be read.
 func (n *procNamespaces) table(pid int, d string) ([]procMount, error) {
 	if len(n.trees) == 0 {
@@ -144,6 +145,16 @@ func (n *procNamespaces) table(pid int, d string) ([]procMount, error) {
 	}
 	path := filepath.Join(d, "mountinfo")
 	first, err := procFirstMountID(path)
+	if err == nil && first == "" {
+		// The first thread leaves the namespace when it ends. Another shows it.
+		thread, why := procLiveThread(d)
+		if thread != "" {
+			path = filepath.Join(thread, "mountinfo")
+			first, err = procFirstMountID(path)
+		} else if why != "" {
+			err = errors.New(why)
+		}
+	}
 	if err != nil || first == "" {
 		return nil, err
 	}

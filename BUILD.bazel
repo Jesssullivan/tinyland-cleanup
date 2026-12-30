@@ -454,6 +454,7 @@ go_test(
             "plugins/bazel_repo_contents_test.go",
             "plugins/proc_mountns_linux_test.go",
             "plugins/proc_pod_linux_test.go",
+            "plugins/proc_thread_linux_test.go",
             "plugins/proc_user_manager_linux_test.go",
             "plugins/retention_linux_test.go",
             "plugins/agentsession_sandbox_test.go",

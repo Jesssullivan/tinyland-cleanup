@@ -74,7 +74,8 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 // readable) and, where readable, cwd, root, open fds and mappings. A process
 // of this user (procOurs) whose fd table cannot be read makes the inventory
 // incomplete, which keeps every base (R-C622 own_uninspectable). The exceptions
-// are a zombie, a listed comm (procUserManager.lists), a process in a listed user unit (opts.OKUnits) and,
+// are a zombie with no thread left (procLiveThread), a listed comm
+// (procUserManager.lists), a process in a listed user unit (opts.OKUnits) and,
 // for a lane that sets SkipSSHDSessions, a process the kernel's own parent
 // chain proves is an SSH session process. That one is recorded in skipped. A
 // lane that sets SSHDSessionSockets lets it pass too and reads bound sockets.
@@ -104,7 +105,7 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 		if pid == self {
 			return ""
 		}
-		raw, _ := os.ReadFile(filepath.Join(d, "cmdline"))
+		raw, _ := procCmdline(d)
 		proc := bbProc{pid: pid, cmdline: strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))}
 		if opts.StartTimes {
 			proc.start = procStartTime(procRoot, d)
@@ -136,39 +137,40 @@ func bbScanProc(ctx context.Context, procRoot string, self, uid int, opts bbActi
 			}
 			return inspect(pid, d)
 		})
+		var more []string
 		if err != nil {
-			unread = append(unread, "process scan failed: "+err.Error())
+			unread = a.manager.unproven()
+			more = append(more, "process scan failed: "+err.Error())
 		}
 		check := a.manager.unchanged
 		if len(a.skipped)+a.manager.count() > passed {
 			if why := sockets(); why != "" {
-				unread = append(unread, why)
+				more = append(more, why)
 			}
 			check = a.manager.settle
 		}
-		if why := check(); why != "" {
-			unread = append(unread, why)
-		}
-		a.incomplete = append(a.incomplete, unread...)
+		unread = append(unread, check()...)
+		a.incomplete = append(a.incomplete, append(procReasons(a.manager, unread), more...)...)
 		return a.complete()
 	}
 	unread, err := procRounds(ctx, procRoot, inspect)
-	switch {
-	case ctx.Err() != nil:
-		a.incomplete = append(a.incomplete, "process scan interrupted")
-		return a
-	case err != nil:
-		a.incomplete = append(a.incomplete, "cannot list "+procRoot+": "+err.Error())
+	if ctx.Err() != nil || err != nil {
+		a.incomplete = procReasons(a.manager, a.manager.unproven())
+		if ctx.Err() != nil {
+			a.incomplete = append(a.incomplete, "process scan interrupted")
+		} else {
+			a.incomplete = append(a.incomplete, "cannot list "+procRoot+": "+err.Error())
+		}
 		return a
 	}
-	a.incomplete = append(a.incomplete, unread...)
-	if why := sockets(); why != "" {
-		a.incomplete = append(a.incomplete, why)
-	}
-	if why := a.manager.settle(); why != "" {
-		a.incomplete = append(a.incomplete, why)
-	} else {
+	table := sockets()
+	changed := a.manager.settle()
+	if len(changed) == 0 {
 		a.scope.noteUserManager(a.manager.note())
+	}
+	a.incomplete = append(a.incomplete, procReasons(a.manager, append(changed, unread...))...)
+	if table != "" {
+		a.incomplete = append(a.incomplete, table)
 	}
 	if opts.UseLsof && opts.Lsof != "" {
 		bbLsofIndex(ctx, a, opts)
@@ -225,6 +227,13 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 	if ferr == nil {
 		ferr = refused
 	}
+	// A process whose first thread has ended shows nothing, whether its files are
+	// refused, missing or, to root, empty. Another thread may hold a tree.
+	if ferr == nil || os.IsNotExist(ferr) {
+		if _, why := procLiveThread(d); why != "" {
+			ferr = errors.New(why)
+		}
+	}
 	if ferr != nil {
 		if os.IsNotExist(ferr) {
 			return ""
@@ -233,9 +242,15 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 			return why
 		}
 		comm, state := procCommState(d)
+		zombie := state == "Z"
+		if zombie {
+			if _, why := procLiveThread(d); why != "" {
+				zombie, ferr = false, errors.New(why)
+			}
+		}
 		unit, inUnit := procUserUnit(d, uid)
 		switch {
-		case state == "Z" || a.manager.lists(okComms, pid, comm):
+		case zombie || a.manager.lists(okComms, pid, comm):
 			return ""
 		case a.manager.passes(pid, comm):
 			if nsErr != nil {
@@ -279,6 +294,13 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 			}
 		}
 		f.Close()
+	}
+	if _, left := procLiveThread(d); why == "" && left != "" {
+		// Its first thread ended during the read, so what was read may be a part.
+		if ours, why := bbOurs(d, pid, uid); !ours {
+			return why
+		}
+		return fmt.Sprintf("pid %d was not read in full: %s", pid, left)
 	}
 	return why
 }
@@ -425,9 +447,9 @@ func bbReadMountinfo(path string) ([]string, error) {
 // process's initial environment (/proc/<pid>/environ). A nix-shell keeps its
 // TMPDIR in a temp root without holding a descriptor there, so its environment
 // is the only witness. A same-user process whose environment cannot be read
-// makes the inventory incomplete (the returned reason) unless it is a zombie,
-// a listed comm, in a listed user unit or a pod process whose mounts show what
-// it could use.
+// makes the inventory incomplete (the returned reason) unless it is a zombie
+// (the caller looks for a thread that is left), a listed comm, in a listed user
+// unit or a pod process whose mounts show what it could use.
 func bbIndexProcEnviron(a *bbActivity, index func(path, why string), procRoot, d string, pid, uid int, okComms, okUnits map[string]bool, opts bbActivityOptions) string {
 	raw, err := os.ReadFile(filepath.Join(d, "environ"))
 	if err != nil {

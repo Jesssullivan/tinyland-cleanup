@@ -1510,7 +1510,7 @@ func bazelProcessPIDIsActive(pid int) bool {
 		return err == nil || err == syscall.EPERM
 	}
 	stat := strings.TrimSpace(string(output))
-	return stat != "" && !strings.Contains(stat, "Z")
+	return stat != "" && !psZombie(stat)
 }
 
 func deleteBazelOutputBase(path string, logger *slog.Logger) error {

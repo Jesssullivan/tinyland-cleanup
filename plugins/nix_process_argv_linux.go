@@ -13,7 +13,7 @@ import (
 
 func nixProcessArgv(pid int) ([]string, error) {
 	processDir := filepath.Join("/proc", strconv.Itoa(pid))
-	raw, err := os.ReadFile(filepath.Join(processDir, "cmdline"))
+	raw, err := procCmdline(processDir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("read argv for process %d: %w", pid, os.ErrNotExist)
@@ -32,6 +32,26 @@ func nixProcessArgv(pid int) ([]string, error) {
 	}
 
 	return decodeNixLinuxProcessArgv(raw), nil
+}
+
+// procCmdline reads the command line of the process in dir. The kernel gives an
+// empty one when the first thread has ended, so it is then read through a thread
+// that still runs. An error says that there is one and that it gave none.
+func procCmdline(dir string) ([]byte, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+	if err != nil || len(raw) > 0 {
+		return raw, err
+	}
+	thread, why := procLiveThread(dir)
+	if why == "" {
+		return raw, nil
+	}
+	if thread != "" {
+		if raw, _ = os.ReadFile(filepath.Join(thread, "cmdline")); len(raw) > 0 {
+			return raw, nil
+		}
+	}
+	return nil, errors.New(why)
 }
 
 func decodeNixLinuxProcessArgv(raw []byte) []string {

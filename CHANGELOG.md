@@ -29,6 +29,22 @@ All notable changes to this project will be documented in this file.
   (TIN-7495).** Its parents must be root processes up to the main process of
   `tailscaled.service`.
 
+- **A process whose first thread has ended is no longer taken for a zombie
+  (TIN-7495).** The kernel shows it as one (state `Z`, no cwd, descriptors
+  refused) while its other threads run, and a Bazel output base that such a
+  program worked in was removed. Every lane that reads `/proc` now looks at the
+  other threads. When one runs, or cannot be read, the inventory is incomplete
+  and names the pid and the reason. A true zombie still passes. The Nix
+  collector's session check reads the command line through such a thread, and
+  the older Bazel plugin takes such a server for a live one. See
+  [Configuration](docs/configuration.md#processes-whose-first-thread-has-ended).
+
+- **A refusal names the user manager first (TIN-7495).** When the manager or its
+  helper was not proven, other unreadable processes with lower pids could fill
+  the few reasons a refusal shows, and the temp lane and the Nix GC-root check
+  showed one only. That pid and reason now come first in every lane, also when
+  the proof fails after the scan or the scan runs out of time.
+
 - **A setuid program of this user counts as this user's process (TIN-7495).**
   The inventories read the effective uid only, so `passwd` or `fusermount3` with
   its cwd in a tree was not seen. The real and saved uid count now, on Linux and
@@ -60,6 +76,11 @@ All notable changes to this project will be documented in this file.
   counts an npm package's own `.claude` in a Bazel sandbox as session data, so
   idle output bases that 0.5.5 kept can go. A host that may take no new kind of
   removal sets this to `true` and keeps them. The default is `false`.
+- **`retention.tmp_agents.keep_fixtures_without_config` (TIN-7495).** 0.5.6
+  lets `retention` remove a stale tree with a `.git` that has no config file, in
+  a numbered pytest run. 0.5.5 kept it. A host that may take no new kind of
+  removal sets this to `true`, and both passes keep it. The default is `false`.
+  See [Configuration](docs/configuration.md#settings-that-keep-what-055-kept).
 - **A refusal shows at the end of its cycle.** One warning,
   `cleanup cycle refused removals: a process inventory was incomplete`, names
   each plugin and the pid and reason. The cycle report carries the same in

@@ -25,7 +25,9 @@ func (*procUserManager) passes(int, string) bool { return false }
 func (*procUserManager) doubt(int) string        { return "" }
 func (*procUserManager) count() int              { return 0 }
 func (*procUserManager) pids() []int             { return nil }
-func (*procUserManager) settle() string          { return "" }
+func (*procUserManager) settle() []procUnread    { return nil }
+func (*procUserManager) unproven() []procUnread  { return nil }
+func (*procUserManager) rank(int) int            { return 0 }
 func (*procUserManager) note() string            { return "" }
 
 // procStartTime reads a Linux /proc.

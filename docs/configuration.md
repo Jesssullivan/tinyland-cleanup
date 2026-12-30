@@ -325,8 +325,9 @@ dev_artifacts:
   not let the user inspect and that never work inside a temp root. The default
   covers the tailscaled SSH incubator (`tailscaled be-child ssh`). Its entries
   for the systemd user manager and `(sd-pam)` pass nothing by themselves: those
-  two need the [proof](#user-manager-proof), and so does `tailscaled`. A zombie (state `Z`) holds nothing and is always
-  ignored. What a listed process does expose is still recorded. Setting the
+  two need the [proof](#user-manager-proof), and so does `tailscaled`. A zombie
+  (state `Z`) is ignored only when [no thread of it runs](#processes-whose-first-thread-has-ended).
+  What a listed process does expose is still recorded. Setting the
   key replaces the default list. `sshd-session` is deliberately not listed:
   it stays unreadable for the whole SSH session, and it may hold a forwarded
   agent socket under `/tmp`. So an open SSH session preserves every temp root
@@ -581,12 +582,39 @@ process whose owner cannot be read makes the inventory incomplete too.
 A `/proc` that is mounted with `hidepid=` other than `0` or `off` can leave such
 a process out of its listing. Every inventory refuses there.
 
+### Processes whose first thread has ended
+
+A program can end its first thread while others run. The kernel then shows the
+process as a zombie (state `Z`), with no `cwd`, no descriptors to read and an
+empty command line. The threads that run still hold the working folder and the
+open files. Up to 0.5.6 every lane took such a process for one that holds
+nothing.
+
+On Linux every inventory now reads `/proc/<pid>/task` of a process whose first
+thread has ended:
+
+- when all threads have ended, or the process is gone, it holds nothing. That is
+  a true zombie, which waits for its parent only;
+- when a thread still runs, the process counts as unreadable and the inventory
+  is incomplete. The reason names the pid and the thread: `its first thread has
+  ended and thread <tid> still runs`. The lists and proofs for unreadable
+  processes apply to it as to any other;
+- when the threads cannot be listed, or the state of one cannot be read, the
+  inventory is incomplete too;
+- when a thread ends during the read, the threads are listed again, up to three
+  times, and the process is read again in the next round.
+
+A process whose first thread ends while an inventory reads it is read again. A
+container of any user is translated by the mount table of a thread that runs.
+
 ### Cycle refusals
 
 A cycle in which any process inventory was incomplete ends with one warning,
 `cleanup cycle refused removals: a process inventory was incomplete`. It names
 the plugins and up to three reasons for each. The report carries the same in
-`inventory_refusals`. The log throttle does not fold this line.
+`inventory_refusals`. When the user manager or its helper is not proven, that
+pid and reason stand first in the refusal of every lane. The log throttle does
+not fold this line.
 
 ### Processes that start during a pass
 
@@ -655,6 +683,34 @@ it reads every path bound in `/proc/net/unix`, and a socket under a root holds
 its tree. If that table cannot be read, every tree stays. An in-process SFTP
 server is a child of the session process, fails the proof and keeps every tree.
 `shm_scratch`, the temp lane and the Nix root listing do not use this rule.
+
+## Settings that keep what 0.5.5 kept
+
+0.5.6 removes two kinds of tree that 0.5.5 kept. A host that may take no new
+kind of removal sets both:
+
+```yaml
+agent_session:
+  keep_sandbox_package_links: true
+retention:
+  tmp_agents:
+    keep_fixtures_without_config: true
+```
+
+- `agent_session.keep_sandbox_package_links` (default `false`) keeps an output
+  base with an npm package's own `.claude` in a Bazel sandbox.
+- `retention.tmp_agents.keep_fixtures_without_config` (default `false`) keeps a
+  tree with a `.git` that has no config file, in the age pass and the pressure
+  pass. Without it such a `.git` in a numbered pytest run counts as a fixture
+  when it holds no more than a `HEAD` and an empty `objects/`.
+
+`retention.tmp_agents.pressure.disk_used_percent` is a trigger that 0.5.5 did not
+have. It is off at its default, `0`, and stays off there.
+
+These settings are about what may go, not when. An inventory that made 0.5.5
+refuse can be complete now, for example beside an unreadable pod process, an open
+SSH session or after a failed `lsof`. The lanes then remove what 0.5.5 removed in
+a cycle that did not refuse.
 
 ## Source of Truth
 

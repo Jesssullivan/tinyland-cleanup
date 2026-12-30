@@ -614,15 +614,18 @@ func TestAForkedChildOfTheManagerIsReadAgain(t *testing.T) {
 			for _, name := range []string{"environ", "maps"} {
 				f.write("5000/"+name, "")
 			}
-			reads := 0
-			changeStatNames(t, "/5000/stat", func() string {
-				if reads++; reads == 2 {
-					// It has started its program. The proven two stay unreadable.
-					tempProcReadlink, tempProcReadDir = readlink, readDir
-					denyProcReads(t, f.denied[:2], f.denied[:2])
+			reads, refused := 0, tempProcReadlink
+			tempProcReadlink = func(path string) (string, error) {
+				if path == filepath.Join(child, "cwd") {
+					if reads++; reads == 2 {
+						// It has started its program. The proven two stay unreadable.
+						tempProcReadlink, tempProcReadDir = readlink, readDir
+						denyProcReads(t, f.denied[:2], f.denied[:2])
+						return tempProcReadlink(path)
+					}
 				}
-				return "systemd"
-			})
+				return refused(path)
+			}
 			if why := refuses(context.Background(), f); why != "" || reads != 2 {
 				t.Fatalf("refused after %d reads: %q", reads, why)
 			}

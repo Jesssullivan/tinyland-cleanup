@@ -1773,6 +1773,12 @@ type nixProcessPSArgsReader func(ctx context.Context, pid int) ([]string, error)
 
 var errNixPSArgsUnavailable = errors.New("ps reports no command line")
 
+// psZombie reports whether a ps state is that of a process that has ended. On
+// Linux an "l" says that it has more than one thread: then only the first ended.
+func psZombie(stat string) bool {
+	return strings.HasPrefix(stat, "Z") && !strings.Contains(stat, "l")
+}
+
 func nixProcessPSArgs(ctx context.Context, pid int) ([]string, error) {
 	output, err := commandContext(ctx, "ps", "-ww", "-o", "stat=,args=", "-p", strconv.Itoa(pid)).Output()
 	fields := strings.Fields(string(output))
@@ -1784,8 +1790,11 @@ func nixProcessPSArgs(ctx context.Context, pid int) ([]string, error) {
 		}
 		return nil, err
 	}
-	if len(fields) == 0 || strings.HasPrefix(fields[0], "Z") {
+	if len(fields) == 0 || psZombie(fields[0]) {
 		return nil, os.ErrNotExist
+	}
+	if strings.HasPrefix(fields[0], "Z") {
+		return nil, errNixPSArgsUnavailable // a thread of it still runs
 	}
 	args := fields[1:]
 	if len(args) == 0 || args[0] == "<defunct>" {

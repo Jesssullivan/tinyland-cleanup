@@ -52,6 +52,97 @@ func procCommState(dir string) (comm, state string) {
 	return s[open+1 : close], state
 }
 
+// procThreadStat is what <dir>/stat says about one thread. The stat file of a
+// process is that of its first thread, but for the number of threads.
+type procThreadStat struct {
+	state   string
+	exiting bool // the thread has begun to end and may hold nothing any more
+	threads int  // threads of the process that are not yet removed, 0 if not given
+}
+
+func (s procThreadStat) ended() bool { return s.state == "Z" || strings.EqualFold(s.state, "X") }
+
+func procReadThreadStat(dir string) (procThreadStat, error) {
+	raw, err := procStatFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return procThreadStat{}, err
+	}
+	fields := strings.Fields(string(raw)[strings.LastIndexByte(string(raw), ')')+1:])
+	if !strings.Contains(string(raw), ")") || len(fields) == 0 {
+		return procThreadStat{}, errors.New("its stat file has no state")
+	}
+	st := procThreadStat{state: fields[0]}
+	if len(fields) > 6 { // field 9, flags; PF_EXITING is 4
+		flags, _ := strconv.ParseUint(fields[6], 10, 64)
+		st.exiting = flags&4 != 0
+	}
+	if len(fields) > 17 { // field 20, num_threads
+		st.threads, _ = strconv.Atoi(fields[17])
+	}
+	return st, nil
+}
+
+// procLiveThreadTries is how often the threads of a process are listed again
+// when one ended during the read.
+const procLiveThreadTries = 3
+
+// procLiveThread looks for what a process whose first thread has ended still
+// has. The kernel shows such a process as a zombie (state Z), with no cwd, no
+// descriptors to read and an empty command line, for as long as any other thread
+// runs, and that thread holds everything the process held.
+//
+// why is "" when the first thread in dir (/proc/<pid>) still runs, when the
+// process is gone and when all its threads have ended: a true zombie holds
+// nothing. Otherwise why says what keeps the process from being settled, and
+// thread is the folder of a thread that runs, when one is known.
+func procLiveThread(dir string) (thread, why string) {
+	first, err := procReadThreadStat(dir)
+	if procGone(err) {
+		return "", ""
+	}
+	if err != nil {
+		return "", "its state cannot be read: " + err.Error()
+	}
+	if !first.ended() && !first.exiting {
+		return "", ""
+	}
+	for try := 0; try < procLiveThreadTries; try++ {
+		tasks, err := tempProcReadDir(filepath.Join(dir, "task"))
+		if procGone(err) {
+			return "", ""
+		}
+		if err != nil {
+			return "", "its first thread has ended and its threads cannot be listed: " + err.Error()
+		}
+		left := false // a thread ended between the listing and its read
+		for _, task := range tasks {
+			if task.Name() == filepath.Base(dir) {
+				continue
+			}
+			one := filepath.Join(dir, "task", task.Name())
+			st, err := procReadThreadStat(one)
+			switch {
+			case procGone(err):
+				left = true
+			case err != nil:
+				return "", fmt.Sprintf("its first thread has ended and the state of thread %s cannot be read: %v", task.Name(), err)
+			case !st.ended():
+				return one, fmt.Sprintf("its first thread has ended and thread %s still runs", task.Name())
+			}
+		}
+		// The kernel can cut a listing short when a thread ends meanwhile, so
+		// the count is compared too.
+		now, err := procReadThreadStat(dir)
+		if procGone(err) {
+			return "", ""
+		}
+		if err == nil && !left && now.threads <= len(tasks) {
+			return "", ""
+		}
+	}
+	return "", "its first thread has ended and its other threads changed while they were read"
+}
+
 // procOKComms indexes an uninspectable-ok comm list for lookup. The names of the
 // user manager and its helper are left out, whatever the list says: any process
 // can take them, so only procUserManager passes such a process (TIN-7495).

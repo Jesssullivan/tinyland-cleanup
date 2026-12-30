@@ -255,6 +255,10 @@ func newProcUserManager(ctx context.Context, procRoot string, uid int) *procUser
 	return &procUserManager{ctx: ctx, procRoot: procRoot, uid: uid, passed: map[int]procPassed{}, doubts: map[int]string{}, sessions: map[int]string{}}
 }
 
+// procManagerDoubt begins the reason why a process with one of the manager's
+// names is not proven.
+const procManagerDoubt = "not proven to be the user manager: "
+
 // passes reports whether the unreadable process pid is the proven user manager
 // or its helper. comm is the one name the caller read and decides on. A process
 // that has another name by the time of the proof does not pass, and the next
@@ -269,7 +273,7 @@ func (m *procUserManager) passes(pid int, comm string) bool {
 	}
 	ticks, err := m.prove(pid, comm)
 	if err != nil {
-		m.doubts[pid] = "not proven to be the user manager: " + err.Error()
+		m.doubts[pid] = procManagerDoubt + err.Error()
 		return false
 	}
 	m.passed[pid] = procPassed{comm, ticks}
@@ -316,6 +320,31 @@ func (m *procUserManager) doubt(pid int) string {
 	return ""
 }
 
+// rank orders the reasons of a refusal: the user manager's main process, then
+// each other process judged as the manager or its helper, then the rest.
+func (m *procUserManager) rank(pid int) int {
+	_, passed := m.passed[pid]
+	switch {
+	case !passed && !strings.HasPrefix(m.doubts[pid], procManagerDoubt):
+		return 2
+	case pid != m.record.mainPID:
+		return 1
+	}
+	return 0
+}
+
+// unproven lists the processes that were not proven to be the manager or its
+// helper so far, for a scan that ends before procRounds has a result.
+func (m *procUserManager) unproven() []procUnread {
+	var out []procUnread
+	for _, pid := range sortedPIDs(m.doubts) {
+		if why := m.doubts[pid]; strings.HasPrefix(why, procManagerDoubt) {
+			out = append(out, procUnread{pid, fmt.Sprintf("pid %d %s", pid, why)})
+		}
+	}
+	return out
+}
+
 // count is how many processes have passed on a proof.
 func (m *procUserManager) count() int { return len(m.passed) + len(m.sessions) }
 
@@ -336,9 +365,9 @@ func sortedPIDs[V any](set map[int]V) []int {
 	return out
 }
 
-// settle repeats the question and the proof after a scan. It returns why the
-// scan may have passed another process than the one it judged, or "".
-func (m *procUserManager) settle() string {
+// settle repeats the question and the proof after a scan. It returns the
+// processes that may be another than the one the scan judged.
+func (m *procUserManager) settle() []procUnread {
 	if len(m.passed) > 0 {
 		before := m.record
 		m.ask()
@@ -361,14 +390,14 @@ func (m *procUserManager) settle() string {
 // The manager has one helper. A start time is a clock tick, 10 ms, so a service
 // that was forked in the tick of the handoff can pass beside it. Then neither is
 // known to be the helper and both refuse.
-func (m *procUserManager) unchanged() string {
+func (m *procUserManager) unchanged() []procUnread {
 	helper := 0
 	for _, pid := range m.pids() {
 		if m.passed[pid].name != procUserHelperName {
 			continue
 		}
 		if helper != 0 {
-			return fmt.Sprintf("pid %d and pid %d both fit the user manager's one (sd-pam) helper", helper, pid)
+			return []procUnread{{helper, fmt.Sprintf("pid %d and pid %d both fit the user manager's one (sd-pam) helper", helper, pid)}}
 		}
 		helper = pid
 	}
@@ -379,7 +408,7 @@ func (m *procUserManager) unchanged() string {
 			err = errors.New("its start time changed")
 		}
 		if err != nil {
-			return fmt.Sprintf("pid %d passed as the user manager and no longer does: %v", pid, err)
+			return []procUnread{{pid, fmt.Sprintf("pid %d passed as the user manager and no longer does: %v", pid, err)}}
 		}
 	}
 	for _, pid := range sortedPIDs(m.sessions) {
@@ -391,10 +420,10 @@ func (m *procUserManager) unchanged() string {
 			err = errors.New("its start time changed")
 		}
 		if err != nil {
-			return fmt.Sprintf("pid %d passed as a process of tailscaled.service and no longer does: %v", pid, err)
+			return []procUnread{{pid, fmt.Sprintf("pid %d passed as a process of tailscaled.service and no longer does: %v", pid, err)}}
 		}
 	}
-	return ""
+	return nil
 }
 
 // note says which processes passed and why, for the cycle's log line.

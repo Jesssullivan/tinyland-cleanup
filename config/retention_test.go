@@ -79,3 +79,18 @@ func TestLoadConfigRemoteFixturesNeedADay(t *testing.T) {
 		t.Fatal("setting must be off by default")
 	}
 }
+
+func TestLoadConfigKeepFixturesWithoutConfig(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c.yaml")
+	body := "retention:\n  tmp_agents:\n    keep_fixtures_without_config: true\n"
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadConfig(path)
+	if err != nil || !cfg.Retention.TmpAgents.KeepFixturesWithoutConfig {
+		t.Fatalf("setting not loaded: %v", err)
+	}
+	if cfg, err = LoadConfig("default.yaml"); err != nil || cfg.Retention.TmpAgents.KeepFixturesWithoutConfig {
+		t.Fatalf("setting must be off by default: %v", err)
+	}
+}

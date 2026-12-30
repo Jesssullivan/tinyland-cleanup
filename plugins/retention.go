@@ -477,7 +477,7 @@ func (p *RetentionPlugin) decide(ctx context.Context, cfg *config.Config, c rete
 	if c.rule == retentionRuleTmpAgents {
 		fixtureParents = cfg.Retention.TmpAgents.FixtureRepoParents
 	}
-	stats, why := p.walkTree(ctx, path, uint64(st.Dev), walkLimit, fixtureParents, cfg.Retention.TmpAgents.FixtureReposWithRemote)
+	stats, why := p.walkTree(ctx, path, uint64(st.Dev), walkLimit, fixtureParents, cfg.Retention.TmpAgents.FixtureReposWithRemote, cfg.Retention.TmpAgents.KeepFixturesWithoutConfig)
 	target.Bytes = stats.allocated
 	target.gitCustody = stats.gitCustody
 	if stats.apparent != stats.allocated {
@@ -640,7 +640,7 @@ const gitCustodyWorkTree = "tracked files or unsaved work in a Git work tree"
 //
 // A .git keeps the tree unless it is a fixture repository (see
 // retentionFixtureRepo) and fixtureParents is not empty.
-func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64, limit int, fixtureParents []string, allowRemote bool) (retentionTreeStats, string) {
+func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64, limit int, fixtureParents []string, allowRemote, keepWithoutConfig bool) (retentionTreeStats, string) {
 	var stats retentionTreeStats
 	now := p.clock()
 	err := filepath.WalkDir(path, func(walked string, d fs.DirEntry, walkErr error) error {
@@ -658,7 +658,7 @@ func (p *RetentionPlugin) walkTree(ctx context.Context, path string, dev uint64,
 			return errors.New("holds keep marker " + d.Name())
 		}
 		if d.Name() == ".git" {
-			if why := retentionFixtureRepo(path, walked, d, fixtureParents, allowRemote); why != "" {
+			if why := retentionFixtureRepo(path, walked, d, fixtureParents, allowRemote, keepWithoutConfig); why != "" {
 				stats.gitCustody = why
 				return errors.New("contains a Git repository (.git): Git custody (" + why + ")")
 			}
@@ -725,7 +725,8 @@ var (
 //     operator ruling TIN-5770 2026-12-17), read directly;
 //   - or no config at all, inside a numbered pytest run and with nothing in
 //     the .git but a HEAD (see isHandMadeGit). Tests write such fakes by
-//     hand. Any other failure to read the config keeps the tree;
+//     hand. keepWithoutConfig (keep_fixtures_without_config) keeps such a tree,
+//     as 0.5.5 did. Any other failure to read the config keeps the tree;
 //   - no linked work trees (.git/worktrees), no commondir, no
 //     config.worktree and no core.worktree;
 //   - with allowRemote, inside a numbered pytest run (pytest-of-*/pytest-N/),
@@ -734,7 +735,7 @@ var (
 // Two users elsewhere are not visible from here: a clone that borrows objects
 // (git clone --shared), and a work tree made with --separate-git-dir, which
 // writes no core.worktree.
-func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string, allowRemote bool) string {
+func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string, allowRemote, keepWithoutConfig bool) string {
 	if len(parents) == 0 {
 		return "fixture repositories are not allowed"
 	}
@@ -754,6 +755,9 @@ func retentionFixtureRepo(tree, gitPath string, d fs.DirEntry, parents []string,
 		return why
 	}
 	if absent {
+		if keepWithoutConfig {
+			return "config missing (keep_fixtures_without_config)"
+		}
 		if !inPytestRun(elems) {
 			return "config missing outside a numbered pytest run"
 		}

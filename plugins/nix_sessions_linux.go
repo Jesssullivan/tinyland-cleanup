@@ -64,17 +64,21 @@ func nixOwnProcs() ([]string, error) {
 
 // nixProcMatches reports whether a process is a session: argv[0], the
 // basename of a script's argv[1], or the comm names one of comms.
-func nixProcMatches(dir string, comms map[string]bool) bool {
-	raw, err := os.ReadFile(filepath.Join(dir, "cmdline"))
+// The error is about a process that may be one and cannot be read.
+func nixProcMatches(dir string, comms map[string]bool) (bool, error) {
+	raw, err := procCmdline(dir)
+	if procGone(err) {
+		return false, nil
+	}
 	if err != nil {
-		return false
+		return false, err
 	}
 	var args []string
 	for _, arg := range bytes.Split(bytes.TrimRight(raw, "\x00"), []byte{0}) {
 		args = append(args, string(arg))
 	}
 	comm, _ := procCommState(dir)
-	return nixSessionMatches(args, comm, comms)
+	return nixSessionMatches(args, comm, comms), nil
 }
 
 func nixProcStart(dir string, boot time.Time) (time.Time, bool) {
@@ -114,7 +118,11 @@ func nixSessionStartTimes(comms []string) ([]time.Time, error) {
 	}
 	var starts []time.Time
 	for _, dir := range dirs {
-		if !nixProcMatches(dir, set) {
+		session, err := nixProcMatches(dir, set)
+		if err != nil {
+			return nil, fmt.Errorf("cannot read the command line of %s: %w", dir, err)
+		}
+		if !session {
 			continue
 		}
 		if start, ok := nixProcStart(dir, boot); ok {
@@ -158,18 +166,23 @@ func nixLiveCwds(ctx context.Context, okComms, within []string) ([]string, error
 			return "" // exited
 		}
 		comm, state := procCommState(dir)
-		if state == "Z" || manager.lists(ok, pid, comm) || manager.passes(pid, comm) {
+		zombie := state == "Z"
+		if zombie {
+			if _, why := procLiveThread(dir); why != "" {
+				zombie, err = false, errors.New(why)
+			}
+		}
+		if zombie || manager.lists(ok, pid, comm) || manager.passes(pid, comm) {
 			return ""
 		}
 		return fmt.Sprintf("cannot read the cwd of pid %d (%s): %v%s", pid, comm, err, manager.doubt(pid))
 	})
-	if err == nil && len(unread) == 0 {
-		if why := manager.settle(); why != "" {
-			unread = []string{why}
+	if err != nil {
+		if why := procReasons(manager, manager.unproven()); len(why) > 0 {
+			err = fmt.Errorf("%s; %w", why[0], err)
 		}
-	}
-	if len(unread) > 0 {
-		err = errors.New(unread[0])
+	} else if why := procReasons(manager, append(manager.settle(), unread...)); len(why) > 0 {
+		err = errors.New(why[0])
 	}
 	if err != nil {
 		NoteInventoryRefusal(ctx, err.Error())

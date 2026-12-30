@@ -223,6 +223,8 @@ immediately before removal:
   run (`pytest-of-<user>/pytest-<N>/`) and only when it is empty or holds no
   more than a `HEAD` file and an empty `objects/`. With anything else inside it
   may be a repository that lost its config, or a clone still being made.
+  `tmp_agents.keep_fixtures_without_config` (default false) keeps every tree
+  with such a `.git`, as 0.5.5 did, in both passes.
   A config that is there but cannot be read, or is not a regular file (a
   symlink, a directory), keeps the tree.
   A `.git` file, a remote, a repository anywhere else, or an empty
