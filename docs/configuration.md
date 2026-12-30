@@ -563,12 +563,26 @@ that a service stored with the manager (`FileDescriptorStoreMax=`)
 are not seen.
 
 The name lists (`uninspectable_ok_comms` and its kin) apply to every other name,
-with one condition. An entry `tailscaled` passes a process only when all its uids
-are this user and its parent is the `MainPID` of `tailscaled.service`, with all
-uids 0. Tailscale 1.104 has a root process of the same name between the two,
-which may be there. An SSH session that outlives a restart of tailscaled is
-therefore not proven until it ends. The process can hold files for an SFTP
-client, and they are not seen. The unit lists apply as before.
+except those of SSH session processes. The unit lists apply as before.
+
+An entry `tailscaled` passes a process only when all its uids are this user and
+its parent is the `MainPID` of `tailscaled.service`, with all uids 0. Tailscale
+1.104 has a root process of the same name between the two, which may be there. An
+SSH session that outlives a restart of tailscaled is therefore not proven until
+it ends.
+
+The command line of that process must also show a shell or a command:
+`tailscaled be-child ssh` with `--shell` or `--cmd=`, and without `--sftp`. With
+SELinux enforcing tailscaled serves SFTP, which `scp` uses, inside this process.
+What it has open is then not known, so the inventory refuses until the copy ends.
+The reason names the pid. A mounted `sshfs` or an open file manager on the client
+counts as a copy for as long as it is connected. A command line that shows none of
+these refuses too.
+
+An entry `sshd-session` or `sshd` passes a process only on the
+[parent proof](#ssh-sessions-and-the-process-inventory) of `bazel_bases`, in
+every lane. The SFTP server that sshd runs in its own process (`internal-sftp`)
+has the same name and does not pass.
 
 ### Whose processes count
 
@@ -658,6 +672,9 @@ The `bazel_bases cycle` log line and `last-cycle.json` record
 the first five. Both cover every inventory in the cycle: discovery, each leftover
 aside check and both re-checks of each base and sibling.
 
+The count includes sessions that passed on a name list, such as those of
+tailscaled.
+
 An eligible row names the sessions its own inventories could not read, every pid.
 `inventory_skipped_pids` on the row holds them, and `reason` then says
 `nothing open in any process read` and lists them. `removals.jsonl` stores both.
@@ -682,7 +699,8 @@ whether its roots can contain one. `retention` does: with a proven session open
 it reads every path bound in `/proc/net/unix`, and a socket under a root holds
 its tree. If that table cannot be read, every tree stays. An in-process SFTP
 server is a child of the session process, fails the proof and keeps every tree.
-`shm_scratch`, the temp lane and the Nix root listing do not use this rule.
+`shm_scratch`, the temp lane and the Nix root listing use this rule only for a
+name on their list.
 
 ## Settings that keep what 0.5.5 kept
 

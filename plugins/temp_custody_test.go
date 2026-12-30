@@ -252,8 +252,12 @@ func (f *fakeProcTree) add(pid, uid int, comm, state, cwd string, fds ...string)
 // fixtureTailscaledPID is the main process of tailscaled.service in these tests.
 const fixtureTailscaledPID = 2319
 
+// tailscaledShell is the command line of tailscaled's process of a shell, as read
+// on sting (1.98.9) on December 30, 2026 but for the names in it.
+const tailscaledShell = "/usr/sbin/tailscaled\x00be-child\x00ssh\x00--login-shell=/bin/bash\x00--uid=1000\x00--gid=1000\x00--groups=1000,10\x00--local-user=me\x00--home-dir=/home/me\x00--remote-user=tag:dev\x00--remote-ip=100.64.0.1\x00--has-tty=true\x00--tty-name=pts/13\x00--is-selinux-enforcing\x00--force-v1-behavior\x00--shell\x00"
+
 // addTailscaled adds tailscaled as honey has it, a root child of pid 1, and its
-// process pid of an SSH session of uid.
+// process pid of a shell session of uid.
 func (f *fakeProcTree) addTailscaled(pid, uid int, cwd string) string {
 	f.t.Helper()
 	addStatusProc(f, 1, 0, "systemd", 0)
@@ -267,6 +271,9 @@ func (f *fakeProcTree) addTailscaled(pid, uid int, cwd string) string {
 	}
 	stat := fmt.Sprintf("%d (tailscaled) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 9000 0 0\n", pid)
 	if err := os.WriteFile(filepath.Join(d, "stat"), []byte(stat), 0o600); err != nil {
+		f.t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d, "cmdline"), []byte(tailscaledShell), 0o600); err != nil {
 		f.t.Fatal(err)
 	}
 	if cwd != "" {

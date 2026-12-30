@@ -259,7 +259,7 @@ func bbReadProc(a *bbActivity, ns *procNamespaces, procRoot, d string, pid, uid 
 			return ""
 		case inUnit && okUnits[unit]:
 			return ""
-		case (opts.SkipSSHDSessions || opts.SSHDSessionSockets) && procIsSSHDSessionChild(procRoot, pid, uid):
+		case (opts.SkipSSHDSessions || opts.SSHDSessionSockets) && a.manager.sshdSession(pid, comm):
 			a.skipped = append(a.skipped, pid)
 			return ""
 		case a.indexPod(procRoot, d, pid, comm, opts.Within):

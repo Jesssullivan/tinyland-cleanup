@@ -284,8 +284,8 @@ func (p *RetentionPlugin) evaluate(ctx context.Context, cfg *config.Config) *ret
 		if len(activity.pods) > 0 {
 			pass.metadata["activity.pod_processes"] = strconv.Itoa(len(activity.pods))
 		}
-		if len(activity.skipped) > 0 {
-			pass.metadata["activity.ssh_sessions"] = strconv.Itoa(len(activity.skipped))
+		if n := len(activity.sessions()); n > 0 {
+			pass.metadata["activity.ssh_sessions"] = strconv.Itoa(n)
 		}
 		deny := p.hostState(cfg, activity).deny
 		git := newDevArtifactGitTracker()

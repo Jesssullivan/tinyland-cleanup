@@ -23,8 +23,8 @@ const (
 var procUserManagerNames = map[string]bool{procUserManagerName: true, procUserHelperName: true, procUserHelperListed: true}
 
 // procTailscaledName is the name of tailscaled's SSH process of a session. A
-// list entry with it counts only for a process tailscaled started
-// (procUserManager.lists).
+// list entry with it counts only for a process tailscaled started for a shell or
+// a command (procUserManager.lists).
 const procTailscaledName = "tailscaled"
 
 // procStatFile reads a stat file. Tests replace it to change a name between two
@@ -292,33 +292,54 @@ const procSSHDChainLimit = 8
 //     shell, or anything a shell starts, has a user-owned parent;
 //   - every ancestor from there to pid 1 is named for sshd with all uids 0.
 //
+// sshd serves SFTP in its own process when the subsystem or the forced command
+// of a key is internal-sftp. That server is forked from the session process
+// (OpenSSH 9.9 session.c, do_exec_no_pty), so its parent is a process of the
+// user and it does not pass. Neither does the external sftp-server. That holds
+// from OpenSSH 7.5, which always separates privileges after the login.
+//
 // A process cannot choose its parent. An orphan goes to pid 1 or a subreaper,
 // never to a monitor. Forging the chain takes root: a symlink named
 // sshd-session to sudo or su, kept running after its own parent exits. Root
 // can remove the base directly, so this check does not defend against it.
 func procIsSSHDSessionChild(procRoot string, pid, uid int) bool {
+	return procSSHDSessionDoubt(procRoot, pid, uid) == ""
+}
+
+// procSSHDSessionDoubt returns why procIsSSHDSessionChild is false, or "".
+func procSSHDSessionDoubt(procRoot string, pid, uid int) string {
 	read := func(p int) (procStatus, bool) {
 		return procReadStatus(filepath.Join(procRoot, strconv.Itoa(p)))
 	}
 	session, ok := read(pid)
-	if !ok || !procSSHDComms[session.name] || !session.allUIDs(uid) || session.ppid <= 1 {
-		return false
+	switch {
+	case !ok:
+		return "its status is unreadable"
+	case !procSSHDComms[session.name]:
+		return fmt.Sprintf("its name is %q", session.name)
+	case !session.allUIDs(uid):
+		return fmt.Sprintf("its uids are %v", session.uids)
+	case session.ppid <= 1:
+		return "its parent has ended"
 	}
 	ancestor := session.ppid
 	for hop := 0; hop < procSSHDChainLimit; hop++ {
 		st, ok := read(ancestor)
-		if !ok || !st.allUIDs(0) {
-			return false
-		}
-		if ancestor == 1 {
-			return true
-		}
-		if !procSSHDComms[st.name] {
-			return false
+		switch {
+		case !ok:
+			return fmt.Sprintf("the status of pid %d above it is unreadable", ancestor)
+		case hop == 0 && procSSHDComms[st.name] && st.allUIDs(uid):
+			return fmt.Sprintf("its parent, pid %d (%s), is itself a process of the session, as for the SFTP server that sshd runs in its own process", ancestor, st.name)
+		case !st.allUIDs(0):
+			return fmt.Sprintf("pid %d (%s) above it has uids %v, not root's", ancestor, st.name, st.uids)
+		case ancestor == 1:
+			return ""
+		case !procSSHDComms[st.name]:
+			return fmt.Sprintf("pid %d (%s) above it is no process of sshd", ancestor, st.name)
 		}
 		ancestor = st.ppid
 	}
-	return false
+	return "pid 1 is not above it"
 }
 
 // boundSocketPaths lists the paths unix sockets are bound to, listening or not,

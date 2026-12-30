@@ -175,6 +175,7 @@ type bbActivity struct {
 	procs      []bbProc
 	incomplete []string
 	// skipped are the pids of unreadable processes SkipSSHDSessions let pass.
+	// sessions adds those a name list let pass.
 	skipped []int
 	// pods are the unreadable pod processes whose mounts show what they could
 	// use (procPodReach), and reach the trees they could.
@@ -193,6 +194,11 @@ type bbActivity struct {
 	// refresh reads the processes that started since (Linux; nil elsewhere). It
 	// returns why the inventory is no longer complete, or "".
 	refresh func(ctx context.Context) string
+}
+
+// sessions lists the SSH session processes that passed unread, by either rule.
+func (a *bbActivity) sessions() []int {
+	return bbMergePIDs(a.manager.sessionPIDs(), a.skipped)
 }
 
 // arrived returns why path is in use after a look at the processes that started
@@ -562,7 +568,7 @@ func (c *bbCycle) noteSkipped(pids []int) {
 // and renders its reason. Such a process may hold a path in the base, so the
 // reason does not claim nothing is open.
 func (r *bbRow) noteUnread(a *bbActivity) {
-	r.InventorySkippedPIDs = bbMergePIDs(r.InventorySkippedPIDs, a.skipped)
+	r.InventorySkippedPIDs = bbMergePIDs(r.InventorySkippedPIDs, a.sessions())
 	r.UserManagerPIDs = bbMergePIDs(r.UserManagerPIDs, a.manager.pids())
 	if len(r.InventorySkippedPIDs)+len(r.UserManagerPIDs) == 0 {
 		r.Reason = r.idleNote + ", nothing open, lock free"
@@ -1024,7 +1030,7 @@ func (p *BazelBasesPlugin) run(ctx context.Context, pol *bbPolicy, apply bool, l
 		opts.Within = append(opts.Within, uniquePaths(r, resolvedOrSelf(r))...)
 	}
 	activity := p.env.activity(ctx, opts)
-	cycle.noteSkipped(activity.skipped)
+	cycle.noteSkipped(activity.sessions())
 	cycle.InventoryPods = len(activity.pods)
 	mounts, mountErr := p.env.mountPoints()
 	git := pol.cfg.Git
@@ -1361,7 +1367,7 @@ func (p *BazelBasesPlugin) apply(ctx context.Context, pol *bbPolicy, cycle *bbCy
 			}
 		}
 		note := func(a *bbActivity) {
-			cycle.noteSkipped(a.skipped)
+			cycle.noteSkipped(a.sessions())
 			row.noteUnread(a)
 		}
 		removed, why := p.removeTree(ctx, pol, row.Path, row.Root, row.Carveout, true, stamp, removalOpts, note)
@@ -1517,7 +1523,7 @@ func (p *BazelBasesPlugin) removeAside(ctx context.Context, pol *bbPolicy, aside
 		return
 	}
 	act := p.env.activity(ctx, opts)
-	cycle.noteSkipped(act.skipped)
+	cycle.noteSkipped(act.sessions())
 	if act.complete() != "" || len(act.blockers(aside.path)) > 0 {
 		return
 	}

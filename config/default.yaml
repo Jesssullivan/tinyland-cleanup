@@ -551,9 +551,10 @@ dev_artifacts:
   # its oldest this cycle and the rest later.
   temp_scan_max_roots: 128
   # Same-user processes whose cwd/open files may be unreadable (Linux) without
-  # preserving every temp root: the tailscaled SSH incubator, below its
-  # proven root parent only. systemd, (sd-pam) and sd-pam pass nothing by name:
-  # those two processes need the system manager's proof (docs/configuration.md).
+  # preserving every temp root: the tailscaled SSH incubator of a shell or a
+  # command, below its proven root parent only. systemd, (sd-pam) and sd-pam
+  # pass nothing by name: those two processes need the system manager's proof
+  # (docs/configuration.md).
   # A zombie is ignored once all its threads have ended. Any other unreadable
   # process of the user still preserves every temp root.
   temp_uninspectable_ok_comms:
