@@ -1,6 +1,55 @@
 # Validation status
 
-Updated: 2026-12-28
+Updated: 2026-12-30
+
+## v0.5.7 (TIN-7495)
+
+- **Scope:** #196 and #198, the two changes on main since v0.5.6. The systemd
+  user manager and its helper pass on the system manager's record only. A process
+  whose first thread has ended counts as unreadable while another thread runs. A
+  refusal names the manager first. An SSH session process that serves SFTP itself
+  refuses. New keys `agent_session.keep_sandbox_package_links` and
+  `retention.tmp_agents.keep_fixtures_without_config`, both off by default.
+- **Validated on Linux** (sting, x86_64) at 35f600e, the #198 head, which has
+  the same files as the merge commit 4065407: the plugins tests passed for a
+  second reader with under 30 GiB free in the temp folder. In the writer's whole
+  suite one test failed, `TestHomeLanesStaleWorkRecheckAsksGitAgain`. It fails
+  when 30 GiB or more are free there. In the reader's whole suite the plugins
+  tests reached the default limit of 10 minutes under load, and the other
+  packages passed. `go vet` passed.
+- **SFTP copies at 35f600e:** in private namespaces on sting, `scp` and `sftp`
+  copies ran through the real tailscaled 1.98.9, below a stand-in for its parent,
+  and an OpenSSH 10.6 with `internal-sftp`. The code before #198 had a complete
+  inventory in every lane during a copy. 35f600e refused in every lane that reads the process inventory
+  and chose no folder. Shell and command sessions passed.
+- **Dry run at 35f600e:** the built binary on sting, with sting's name and unit
+  lists and one throwaway idle base. No refusal with 14 tailscaled sessions open,
+  and the user manager and its helper were proven.
+- **Planted faults:** in what #198 adds, 14 of the reader's 15 fail a test. The
+  other changes a report count. In what 2a2943c, the #196 head, adds, the
+  writer's 19 each fail a test and 17 of the reader's 22 do. Of the other five,
+  one only refuses sooner and four are small test gaps.
+- **At 2a2943c, not repeated later:** real programs whose first thread had ended
+  ran in throwaway folders in `bazel_bases`, the temp lane, `retention`,
+  `home_lanes` and the GC-root check. No folder was removed and no GC root was
+  proposed while its program ran. With both new keys on, 1070 synthetic cases
+  gave no removal that 0.5.5 does not make. 0.5.5 removed 478, this code 424, and
+  486 with the keys off.
+- **Known gaps:** a program whose first thread has ended and whose only other
+  thread keeps handing over to a successor passed 1 of 144 whole scans as a true
+  zombie. 648 apply cycles in throwaway folders removed nothing it used.
+  Tailscale's SFTP process was root for 41 to 115 ms at its start in 8 sessions.
+  A scan in that moment does not look at it again, which matters for `retention`
+  only.
+- **On 8a64be2 only,** an earlier commit of #196: the live manager test inside
+  the real `init.scope`.
+- **The release commit** changes only the version strings, this file and
+  the changelog.
+- **Not validated:** a run of the daemon with a host's own whole config, any run
+  as root, a copy from another host through a host's own tailscaled, the sshd 9.9
+  of Rocky Linux, the release workflow and a Darwin test run. `go vet` passed for
+  Darwin without cgo at 35f600e. The Bazel and Nix builds had not run when this
+  was written.
 
 ## v0.5.6 (TIN-7495)
 

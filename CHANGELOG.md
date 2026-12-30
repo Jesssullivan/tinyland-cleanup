@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.5.7] - 2026-12-30
+
 ### Fixed
 
 - **The systemd user manager no longer refuses every Linux inventory
@@ -33,12 +35,14 @@ All notable changes to this project will be documented in this file.
   tailscaled serves SFTP, which `scp` uses, inside the session process that an
   entry `tailscaled` passes unread. A Bazel output base in the middle of a copy
   looked free and could be removed. The process now passes only when its command
-  line shows a shell or a command. A copy refuses the cycle in every lane until
-  it ends, and the reason names the pid. An entry `sshd-session` or `sshd` passed
-  any process of that name, so sshd's own SFTP server (`internal-sftp`) too. It
-  now needs a root sshd as its parent. An eligible `bazel_bases` row says
-  `nothing open in any process read` and names the pids of all SSH sessions that
-  passed unread. Before, it named sshd's only.
+  line shows a shell or a command. A copy refuses the cycle in every lane that
+  reads the process inventory until it ends, and the reason names the pid. The
+  older `dev_artifacts` checks outside the temp lane (`node_modules`, Rust
+  targets, virtual environments) use `ps` and `lsof` and see no copy. An entry
+  `sshd-session` or `sshd` passed any process of that name, so sshd's own SFTP
+  server (`internal-sftp`) too. It now needs a root sshd as its parent. An
+  eligible `bazel_bases` row says `nothing open in any process read` and names
+  the pids of all SSH sessions that passed unread. Before, it named sshd's only.
 
 - **A process whose first thread has ended is no longer taken for a zombie
   (TIN-7495).** The kernel shows it as one (state `Z`, no cwd, descriptors
@@ -96,6 +100,36 @@ All notable changes to this project will be documented in this file.
   `cleanup cycle refused removals: a process inventory was incomplete`, names
   each plugin and the pid and reason. The cycle report carries the same in
   `inventory_refusals`, and `user_manager` says how the manager passed.
+
+### Known gaps
+
+- **A program that hands over from thread to thread can still look like a true
+  zombie (TIN-7495).** Its first thread has ended, and its only other thread
+  keeps starting a successor and ending. When a handover falls between two
+  reads, the scan can miss the thread that runs. A folder the program uses then
+  counts as idle and could be removed. A program built for this passed as a
+  zombie in 1 of 144 whole scans, and 648 apply cycles against it removed no
+  folder. 0.5.6 and older take every process whose first thread has ended for a
+  zombie.
+- **Tailscale's SFTP process is root for some 100 milliseconds at its start
+  (TIN-7495).** A scan in that moment takes it for a process of root and does
+  not look at it again. This matters for `retention` only, whose inventory may be
+  30 seconds old at a removal. `bazel_bases` renames a base and scans again
+  before it removes it.
+
+### Upgrade notes
+
+- **A host that may only do what 0.5.5 did** sets both new keys to `true` in the
+  same change as the version. 0.5.6 and older refuse a config with either key.
+  It also leaves `retention.tmp_agents.pressure.disk_used_percent` unset. Lanes
+  can still remove what 0.5.5 removed in cycles that 0.5.5 refused.
+- **A desktop with `xdg-document-portal.service`** needs the list entries for
+  `fusermount3`, named above, before this version. Without them those lanes
+  refuse.
+- **A standing SFTP connection** (`sshfs`, a file manager) stops the lanes that
+  read the process inventory while it is open. The refusal names the pid.
+- **A host that has been suspended since it booted** gets no removal from any
+  lane that needs the process inventory until it boots again.
 
 ## [0.5.6] - 2026-12-28
 
