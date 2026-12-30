@@ -63,7 +63,7 @@ are omitted when empty. The source of truth is the `cycleReport`,
 - `mounts` (array of mountReport)
 - `plugins` (array of pluginCycleReport)
 - `inventory_refusals` (array, optional): `plugin` (string) and `reasons` (array of string, at most 3) for each plugin whose process inventory was incomplete this cycle. What that inventory covers was kept.
-- `user_manager` (string, optional): how the unreadable systemd user manager, its helper and any process of tailscaled were proven this cycle
+- `user_manager` (string, optional): how the unreadable systemd user manager, its helper and the listed SSH session processes were proven this cycle
 
 ## mountReport
 - `label`, `path` (string); `used_percent`, `free_gb` (float64); `free_bytes` (uint64)

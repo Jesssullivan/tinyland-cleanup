@@ -121,6 +121,9 @@ func (f *managerFixture) hidden(pid, ppid int, comm, scope string, ticks int) {
 	id := strconv.Itoa(pid)
 	f.write(id+"/cgroup", "0::"+f.record.cgroup+scope+"\n")
 	f.write(id+"/task/"+id+"/children", "")
+	if comm == procTailscaledName {
+		f.write(id+"/cmdline", tailscaledShell)
+	}
 	f.start(pid, comm, ticks)
 	f.denied = append(f.denied, d)
 	denyProcReads(f.t, f.denied, f.denied)

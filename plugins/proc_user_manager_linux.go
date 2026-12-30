@@ -32,8 +32,10 @@ import (
 // user@<uid>.service, which root's pid 1 keeps, compared with what the kernel
 // says about the process.
 //
-// The same holds for the third name lab's lists carry, tailscaled: the kernel's
-// chain of parents up to the main process of tailscaled.service proves it.
+// The same holds for the names of SSH session processes on lab's lists. For
+// tailscaled the kernel's chain of parents up to the main process of
+// tailscaled.service proves it, and its command line that it runs a shell or a
+// command. For sshd-session and sshd see procIsSSHDSessionChild.
 
 const (
 	// systemctlPath is where the question goes. PATH is never consulted.
@@ -237,12 +239,12 @@ type procUserManager struct {
 	passed map[int]procPassed
 	doubts map[int]string // pid to why it is not proven
 
-	// The same for tailscaled: whether it was asked for, its main pid, and the
-	// start times of the processes that passed below it.
+	// The same for tailscaled: whether it was asked for and its main pid.
 	tailscaledAsked bool
 	tailscaledPID   int
 	tailscaledErr   error
-	sessions        map[int]string
+	// sessions are the listed SSH session processes that passed.
+	sessions map[int]procPassed
 }
 
 // procPassed is what a process passed as.
@@ -252,7 +254,7 @@ type procPassed struct {
 }
 
 func newProcUserManager(ctx context.Context, procRoot string, uid int) *procUserManager {
-	return &procUserManager{ctx: ctx, procRoot: procRoot, uid: uid, passed: map[int]procPassed{}, doubts: map[int]string{}, sessions: map[int]string{}}
+	return &procUserManager{ctx: ctx, procRoot: procRoot, uid: uid, passed: map[int]procPassed{}, doubts: map[int]string{}, sessions: map[int]procPassed{}}
 }
 
 // procManagerDoubt begins the reason why a process with one of the manager's
@@ -291,25 +293,124 @@ func (m *procUserManager) ask() {
 }
 
 // lists reports whether the name list okComms passes the unreadable process pid,
-// whose name the caller read as comm. Any process can take a listed name, so
-// tailscaled passes only below the main process of tailscaled.service. The
-// caller must still ask settle after its scan.
+// whose name the caller read as comm. Any process can take a listed name, so the
+// names of SSH session processes pass on their proof only. tailscaled must also
+// run a shell or a command, because it can serve files itself. The caller must
+// still ask settle after its scan.
 func (m *procUserManager) lists(okComms map[string]bool, pid int, comm string) bool {
 	delete(m.doubts, pid)
-	if !okComms[comm] || comm != procTailscaledName {
+	if !okComms[comm] || comm != procTailscaledName && !procSSHDComms[comm] {
 		return okComms[comm]
 	}
-	if !m.tailscaledAsked {
+	if comm == procTailscaledName && !m.tailscaledAsked {
 		m.tailscaledAsked = true
 		m.tailscaledPID, m.tailscaledErr = askTailscaledPID(m.ctx)
 	}
-	ticks, err := m.proveTailscaled(pid)
+	ticks, err := m.proveSession(pid, comm)
 	if err != nil {
-		m.doubts[pid] = "not proven to be a process of tailscaled.service: " + err.Error()
+		m.doubts[pid] = "not proven to be " + procSessionKind(comm) + ": " + err.Error()
 		return false
 	}
-	m.sessions[pid] = ticks
+	// Once is enough: a process keeps its command line until it runs another
+	// program, and tailscaled's runs only login and su, which have other names.
+	// settle does not repeat it, because a session that ends has none.
+	if comm == procTailscaledName {
+		if why := procTailscaledJobDoubt(m.dir(pid)); why != "" {
+			m.doubts[pid] = why
+			return false
+		}
+	}
+	m.sessions[pid] = procPassed{comm, ticks}
 	return true
+}
+
+// sshdSession reports whether pid is a proven session process of sshd, for a
+// lane that lets one pass without a list entry (bbActivityOptions).
+func (m *procUserManager) sshdSession(pid int, comm string) bool {
+	if !procSSHDComms[comm] {
+		return false
+	}
+	if why := procSSHDSessionDoubt(m.procRoot, pid, m.uid); why != "" {
+		m.doubts[pid] = "not proven to be " + procSessionKind(comm) + ": " + why
+		return false
+	}
+	return true
+}
+
+// procSessionKind says what a process named comm passes as.
+func procSessionKind(comm string) string {
+	if comm == procTailscaledName {
+		return "a process of tailscaled.service"
+	}
+	return "the session process of an sshd login"
+}
+
+// proveSession proves pid as the SSH session process its name says it is and
+// returns its start time.
+func (m *procUserManager) proveSession(pid int, comm string) (string, error) {
+	if comm == procTailscaledName {
+		return m.proveTailscaled(pid)
+	}
+	if why := procSSHDSessionDoubt(m.procRoot, pid, m.uid); why != "" {
+		return "", errors.New(why)
+	}
+	ticks := procStartTicks(m.dir(pid))
+	if ticks == "" {
+		return "", errors.New("its start time is unreadable")
+	}
+	return ticks, nil
+}
+
+// procTailscaledJobDoubt returns why the tailscaled process in dir may hold
+// files of a tree, or "" when its command line shows a shell or a command. That
+// one waits for its child, which is read like any other process.
+//
+// tailscaled runs a session as `tailscaled be-child ssh`, with --shell, --cmd=
+// or --sftp. For --sftp it starts login or su on most hosts, but with SELinux
+// enforcing, with the node attribute ssh-behavior-v1 or without a usable su it
+// serves SFTP itself (ssh/tailssh/incubator.go, the same in 1.94, 1.98, 1.102,
+// 1.104 and 1.106). Such a process also has a --cmd=, so --sftp decides. The
+// reasons quote nothing: a command can hold a secret.
+//
+// The root parent writes the command line and the user can neither trace the
+// process nor write its memory. An unknown job (1.104 added ssh-monitor and
+// ssh-fwd) and a flag the parser would not reach refuse. Other flags of
+// `be-child ssh` describe the user and the terminal.
+func procTailscaledJobDoubt(dir string) string {
+	raw, err := procCmdline(dir)
+	args := decodeNixLinuxProcessArgv(raw)
+	if err != nil || len(args) == 0 {
+		return "its command line is unreadable, so it may serve files itself"
+	}
+	const unknown = "its command line shows no shell or command session, so it may hold files itself"
+	if len(args) < 3 || args[1] != "be-child" || args[2] != "ssh" {
+		return unknown
+	}
+	runs := false
+	for _, arg := range args[3:] {
+		name, value, given := strings.Cut(arg, "=")
+		if !strings.HasPrefix(name, "-") || strings.Trim(name, "-") == "" {
+			return unknown
+		}
+		on, err := true, error(nil)
+		if given {
+			on, err = strconv.ParseBool(value)
+		}
+		switch strings.TrimPrefix(strings.TrimPrefix(name, "-"), "-") {
+		case "sftp":
+			if on || err != nil {
+				return "it serves files to an SFTP client (sftp, scp) itself, so what it has open is not known"
+			}
+		case "shell":
+			runs = runs || on
+		case "cmd":
+			runs = runs || value != ""
+		}
+	}
+	if !runs {
+		return unknown
+	}
+	return ""
 }
 
 // doubt explains a refusal of a process that has one of the names.
@@ -356,6 +457,14 @@ func (m *procUserManager) pids() []int {
 	return sortedPIDs(m.passed)
 }
 
+// sessionPIDs lists the listed SSH session processes that passed.
+func (m *procUserManager) sessionPIDs() []int {
+	if m == nil {
+		return nil
+	}
+	return sortedPIDs(m.sessions)
+}
+
 func sortedPIDs[V any](set map[int]V) []int {
 	var out []int
 	for pid := range set {
@@ -375,7 +484,7 @@ func (m *procUserManager) settle() []procUnread {
 			m.err = errors.New("the system manager's record changed")
 		}
 	}
-	if len(m.sessions) > 0 {
+	if m.tailscaledAsked && len(m.sessions) > 0 {
 		before := m.tailscaledPID
 		m.tailscaledPID, m.tailscaledErr = askTailscaledPID(m.ctx)
 		if m.tailscaledErr == nil && m.tailscaledPID != before {
@@ -415,12 +524,13 @@ func (m *procUserManager) unchanged() []procUnread {
 		if _, err := os.Stat(m.dir(pid)); procGone(err) {
 			continue // the SSH session ended
 		}
-		ticks, err := m.proveTailscaled(pid)
-		if err == nil && ticks != m.sessions[pid] {
+		was := m.sessions[pid]
+		ticks, err := m.proveSession(pid, was.name)
+		if err == nil && ticks != was.ticks {
 			err = errors.New("its start time changed")
 		}
 		if err != nil {
-			return []procUnread{{pid, fmt.Sprintf("pid %d passed as a process of tailscaled.service and no longer does: %v", pid, err)}}
+			return []procUnread{{pid, fmt.Sprintf("pid %d passed as %s and no longer does: %v", pid, procSessionKind(was.name), err)}}
 		}
 	}
 	return nil
@@ -436,8 +546,12 @@ func (m *procUserManager) note() string {
 			parts = append(parts, fmt.Sprintf("pid %d is its (sd-pam) helper, forked before the manager ran, with no children", pid))
 		}
 	}
-	for _, pid := range sortedPIDs(m.sessions) {
-		parts = append(parts, fmt.Sprintf("pid %d was started by root processes of tailscaled.service, main process pid %d", pid, m.tailscaledPID))
+	for _, pid := range m.sessionPIDs() {
+		if m.sessions[pid].name == procTailscaledName {
+			parts = append(parts, fmt.Sprintf("pid %d was started by root processes of tailscaled.service, main process pid %d, for a shell or a command", pid, m.tailscaledPID))
+		} else {
+			parts = append(parts, fmt.Sprintf("pid %d was started by root processes of sshd", pid))
+		}
 	}
 	return strings.Join(parts, "; ")
 }

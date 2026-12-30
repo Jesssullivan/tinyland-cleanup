@@ -29,6 +29,17 @@ All notable changes to this project will be documented in this file.
   (TIN-7495).** Its parents must be root processes up to the main process of
   `tailscaled.service`.
 
+- **A copy over SSH no longer goes unseen (TIN-7495).** With SELinux enforcing,
+  tailscaled serves SFTP, which `scp` uses, inside the session process that an
+  entry `tailscaled` passes unread. A Bazel output base in the middle of a copy
+  looked free and could be removed. The process now passes only when its command
+  line shows a shell or a command. A copy refuses the cycle in every lane until
+  it ends, and the reason names the pid. An entry `sshd-session` or `sshd` passed
+  any process of that name, so sshd's own SFTP server (`internal-sftp`) too. It
+  now needs a root sshd as its parent. An eligible `bazel_bases` row says
+  `nothing open in any process read` and names the pids of all SSH sessions that
+  passed unread. Before, it named sshd's only.
+
 - **A process whose first thread has ended is no longer taken for a zombie
   (TIN-7495).** The kernel shows it as one (state `Z`, no cwd, descriptors
   refused) while its other threads run, and a Bazel output base that such a
