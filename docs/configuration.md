@@ -323,9 +323,11 @@ dev_artifacts:
 - `temp_uninspectable_ok_comms` lists the exceptions: command names (the
   `comm` field of `/proc/<pid>/stat`) of same-user processes the kernel does
   not let the user inspect and that never work inside a temp root. The default
-  covers the tailscaled SSH incubator (`tailscaled be-child ssh`), the systemd
-  user manager and `(sd-pam)`. A zombie (state `Z`) holds nothing and is always
-  ignored. What a listed process does expose is still recorded. Setting the
+  covers the tailscaled SSH incubator (`tailscaled be-child ssh`). Its entries
+  for the systemd user manager and `(sd-pam)` pass nothing by themselves: those
+  two need the [proof](#user-manager-proof), and so does `tailscaled`. A zombie
+  (state `Z`) is ignored only when [no thread of it runs](#processes-whose-first-thread-has-ended).
+  What a listed process does expose is still recorded. Setting the
   key replaces the default list. `sshd-session` is deliberately not listed:
   it stays unreadable for the whole SSH session, and it may hold a forwarded
   agent socket under `/tmp`. So an open SSH session preserves every temp root
@@ -492,8 +494,127 @@ in another mount namespace, once per namespace and for every user:
   Each path of its processes that can be read is translated to the folder it is
   on this host.
 
+The same holds for this host. When a root is mounted a second time here, the
+paths of host processes and bound sockets under that second mount are translated
+to the folder in the root.
+
 A process of this user whose table cannot be read makes the inventory
 incomplete.
+
+### User manager proof
+
+The kernel lets a process read another's descriptors only when it holds every
+capability the other holds. The systemd user manager holds `CAP_WAKE_ALARM`, so
+its own user can never read them. Its helper `(sd-pam)` is not readable either.
+
+On Linux every inventory passes these two when they are proven, with no setting.
+The names `systemd`, `(sd-pam)` and `sd-pam` never pass a process by themselves
+in any lane, whatever a name list says. Any process can take a name.
+
+The daemon runs `/usr/bin/systemctl --system show user@<uid>.service` when a
+scan first meets such a process, and again after the scan. Each call has 5
+seconds, and one that gets no answer is made once more. It gets an empty
+environment, so `PATH` and the bus variables of the daemon do not reach it.
+`systemctl` and the unit's program must be files only root can change.
+
+The manager is proven when all of this holds:
+
+- its pid is the unit's `MainPID`, the unit is active, runs as this user and
+  lets no other process name its main pid (`NotifyAccess=main`);
+- its parent is pid 1, its name is `systemd` and all its uids are this user;
+- its control group is `init.scope` of that unit;
+- its start time in `/proc/<pid>/stat` is no later than the unit's start or
+  handoff time and at most 10 seconds before the start.
+
+The helper is proven when the manager is and all of this holds:
+
+- its parent is the manager, its name is `(sd-pam)` and all its uids are this
+  user;
+- it is in the same `init.scope` and has no children;
+- it started no later than `ExecMainHandoffTimestampMonotonic`. systemd forks it
+  before it executes the manager, and every user service starts after that;
+- no other process fits. Start times are in ticks of 10 ms, so a service forked
+  in the tick of the handoff can fit too. Then the inventory is incomplete.
+
+Both must have the same start time after the scan.
+
+Without the proof the inventory is incomplete, and the lane removes nothing that
+depends on it. The log and the report name the pid and the reason. That is so
+when:
+
+- `systemctl` is missing, fails, is slow twice or gives an answer that is not
+  accepted;
+- systemd is older than 256 and gives no handoff time;
+- the host has been suspended since it booted. The kernel's start times then
+  count on another clock than the system manager's. The daemon reads
+  `CLOCK_MONOTONIC`, `CLOCK_BOOTTIME` and `CLOCK_MONOTONIC` before each question
+  and goes on only when the second is at most 1 ms ahead of the first. It tries
+  10 times. A clock that cannot be read refuses too.
+
+So a laptop that sleeps gets nothing from these lanes after its first suspend,
+until it boots again.
+
+A proven manager is still read where that is possible. Its command line and
+mount table count. Its children are in the same inventory. Every path a unix
+socket is bound to is held, because the manager can hold sockets for a
+`.socket` unit. `bazel_bases` reads the server pid file and the lock of each
+base, and an eligible row lists the proven pids in `user_manager_pids`. Files
+that a service stored with the manager (`FileDescriptorStoreMax=`)
+are not seen.
+
+The name lists (`uninspectable_ok_comms` and its kin) apply to every other name,
+with one condition. An entry `tailscaled` passes a process only when all its uids
+are this user and its parent is the `MainPID` of `tailscaled.service`, with all
+uids 0. Tailscale 1.104 has a root process of the same name between the two,
+which may be there. An SSH session that outlives a restart of tailscaled is
+therefore not proven until it ends. The process can hold files for an SFTP
+client, and they are not seen. The unit lists apply as before.
+
+### Whose processes count
+
+On Linux an inventory counts a process as this user's by its real, effective or
+saved uid. A setuid program such as `passwd` or `fusermount3` keeps the real uid
+of the user who started it. The kernel refuses its links, so it makes the
+inventory incomplete until it ends or a unit or name list has it. On a desktop
+`fusermount3` runs as long as the session, in `xdg-document-portal.service`. A
+process whose owner cannot be read makes the inventory incomplete too.
+
+A `/proc` that is mounted with `hidepid=` other than `0` or `off` can leave such
+a process out of its listing. Every inventory refuses there.
+
+### Processes whose first thread has ended
+
+A program can end its first thread while others run. The kernel then shows the
+process as a zombie (state `Z`), with no `cwd`, no descriptors to read and an
+empty command line. The threads that run still hold the working folder and the
+open files. Up to 0.5.6 every lane took such a process for one that holds
+nothing.
+
+On Linux every inventory now reads `/proc/<pid>/task` of a process whose first
+thread has ended:
+
+- when all threads have ended, or the process is gone, it holds nothing. That is
+  a true zombie, which waits for its parent only;
+- when a thread still runs, the process counts as unreadable and the inventory
+  is incomplete. The reason names the pid and the thread: `its first thread has
+  ended and thread <tid> still runs`. The lists and proofs for unreadable
+  processes apply to it as to any other;
+- when the threads cannot be listed, or the state of one cannot be read, the
+  inventory is incomplete too;
+- when a thread ends during the read, the threads are listed again, up to three
+  times, and the process is read again in the next round.
+
+A process whose first thread ends while an inventory reads it is read again. A
+container of any user is translated by the mount table of a thread that runs.
+
+### Cycle refusals
+
+A cycle in which any process inventory was incomplete ends with one warning,
+`cleanup cycle refused removals: a process inventory was incomplete`. It names
+the plugins and up to three reasons for each. The report carries the same in
+`inventory_refusals`. When the user manager or its helper is not proven, that
+pid and reason stand first in the refusal of every lane. The log throttle does
+not fold this line.
 
 ### Processes that start during a pass
 
@@ -562,6 +683,34 @@ it reads every path bound in `/proc/net/unix`, and a socket under a root holds
 its tree. If that table cannot be read, every tree stays. An in-process SFTP
 server is a child of the session process, fails the proof and keeps every tree.
 `shm_scratch`, the temp lane and the Nix root listing do not use this rule.
+
+## Settings that keep what 0.5.5 kept
+
+0.5.6 removes two kinds of tree that 0.5.5 kept. A host that may take no new
+kind of removal sets both:
+
+```yaml
+agent_session:
+  keep_sandbox_package_links: true
+retention:
+  tmp_agents:
+    keep_fixtures_without_config: true
+```
+
+- `agent_session.keep_sandbox_package_links` (default `false`) keeps an output
+  base with an npm package's own `.claude` in a Bazel sandbox.
+- `retention.tmp_agents.keep_fixtures_without_config` (default `false`) keeps a
+  tree with a `.git` that has no config file, in the age pass and the pressure
+  pass. Without it such a `.git` in a numbered pytest run counts as a fixture
+  when it holds no more than a `HEAD` and an empty `objects/`.
+
+`retention.tmp_agents.pressure.disk_used_percent` is a trigger that 0.5.5 did not
+have. It is off at its default, `0`, and stays off there.
+
+These settings are about what may go, not when. An inventory that made 0.5.5
+refuse can be complete now, for example beside an unreadable pod process, an open
+SSH session or after a failed `lsof`. The lanes then remove what 0.5.5 removed in
+a cycle that did not refuse.
 
 ## Source of Truth
 

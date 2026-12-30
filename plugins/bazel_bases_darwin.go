@@ -53,6 +53,7 @@ func bbAccessTime(info os.FileInfo) (time.Time, bool) {
 // fails, the inventory is incomplete and every base is kept.
 func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 	a := newBBActivity()
+	a.scope = runScopeFrom(ctx)
 	procs, err := unix.SysctlKinfoProcSlice("kern.proc.all")
 	if err != nil {
 		a.incomplete = append(a.incomplete, "cannot list processes: "+err.Error())
@@ -66,7 +67,7 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 		if pid <= 0 || pid == self {
 			continue
 		}
-		if kp.Eproc.Ucred.Uid == uid {
+		if darwinOurs(&kp, uid) {
 			own = append(own, bbOwnProc{pid: pid, comm: darwinComm(kp.Proc.P_comm[:]), zombie: kp.Proc.P_stat == darwinSZOMB})
 		}
 		argv, err := nixProcessArgv(pid)
@@ -93,7 +94,7 @@ func bbScanActivity(ctx context.Context, opts bbActivityOptions) *bbActivity {
 	}
 	bbLsofIndex(ctx, a, opts)
 	if opts.RequireLsofSameUser && a.lsofError == "" {
-		a.incomplete = append(a.incomplete, bbLsofMissingOwn(a.lsofPids, own, procCommSet(opts.OKComms), darwinPidAlive)...)
+		a.incomplete = append(a.incomplete, bbLsofMissingOwn(a.lsofPids, own, procOKComms(opts.OKComms), darwinPidAlive)...)
 	}
 	return a
 }

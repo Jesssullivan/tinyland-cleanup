@@ -5,6 +5,7 @@ package plugins
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -31,7 +32,10 @@ type procNamespaces struct {
 	self  []procMount
 	// host holds the mount ids of this daemon's namespace. Ids are unique on
 	// the host, so the first id of a table tells the namespaces apart.
-	host   map[string]bool
+	host map[string]bool
+	// again are the mounts of this host that show a tree at another path, and
+	// every mount below them. Empty on a host with no such mount.
+	again  []procMount
 	tables map[string][]procMount
 	hold   func(path, why string)
 }
@@ -54,8 +58,40 @@ func newProcNamespaces(procRoot string, within []string, hold func(path, why str
 			n.trees = append(n.trees, t...)
 		}
 	}
+	n.findAgain()
 	n.holdMounts(self, "a mount of this host")
 	return n
+}
+
+// findAgain fills again. A process of this namespace that uses a tree through a
+// second mount shows the path of that mount.
+func (n *procNamespaces) findAgain() {
+	var points []string
+	for _, t := range n.trees {
+		serving, _ := procMountOf(n.self, t.host)
+		for _, m := range n.self {
+			if m.id != serving.id && t.shownBy(m.dev, m.root) != "" {
+				points = append(points, m.point)
+			}
+		}
+	}
+	for _, m := range n.self {
+		for _, p := range points {
+			if bbUnder(m.point, p) {
+				n.again = append(n.again, m)
+				break
+			}
+		}
+	}
+}
+
+// here returns the paths inside the trees that path names through a second mount
+// on this host.
+func (n *procNamespaces) here(path string) []string {
+	if len(n.again) == 0 {
+		return nil
+	}
+	return n.translate(n.again, path)
 }
 
 // holdMounts holds what the mounts of one table show of the trees. A mount of a
@@ -98,17 +134,32 @@ func (n *procNamespaces) translate(mounts []procMount, path string) []string {
 	return n.inside(m.dev, filepath.Join(m.root, strings.TrimPrefix(path, m.point)))
 }
 
-// table returns the mounts of the process in d (/proc/<pid>), or nil when it is
-// in this daemon's namespace or has none (exited, zombie, kernel thread). An
-// error means its table could not be read.
+// table returns the mounts of the process in d (/proc/<pid>) that its paths must
+// be translated by, or nil when it has none (exited, zombie, kernel thread). In
+// this daemon's namespace those are the second mounts of a tree. A process whose
+// first thread has ended is read through another one. An error means
+// its table could not be read.
 func (n *procNamespaces) table(pid int, d string) ([]procMount, error) {
 	if len(n.trees) == 0 {
 		return nil, nil
 	}
 	path := filepath.Join(d, "mountinfo")
 	first, err := procFirstMountID(path)
-	if err != nil || first == "" || n.host[first] {
+	if err == nil && first == "" {
+		// The first thread leaves the namespace when it ends. Another shows it.
+		thread, why := procLiveThread(d)
+		if thread != "" {
+			path = filepath.Join(thread, "mountinfo")
+			first, err = procFirstMountID(path)
+		} else if why != "" {
+			err = errors.New(why)
+		}
+	}
+	if err != nil || first == "" {
 		return nil, err
+	}
+	if n.host[first] {
+		return n.again, nil
 	}
 	if t, ok := n.tables[first]; ok {
 		return t, nil
@@ -144,7 +195,7 @@ func procFirstMountID(path string) (string, error) {
 	defer f.Close()
 	buf := make([]byte, 512)
 	k, err := f.Read(buf)
-	if k == 0 {
+	if k == 0 && (err == nil || errors.Is(err, io.EOF) || procNoNamespace(err)) {
 		return "", nil // no mount below its root, or it exited since
 	}
 	if err != nil {
@@ -152,4 +203,25 @@ func procFirstMountID(path string) (string, error) {
 	}
 	id, _, _ := strings.Cut(string(buf[:k]), " ")
 	return id, nil
+}
+
+// procHidden returns why the /proc at procRoot may leave processes out, or nil.
+// With hidepid=2 or 4 it does not list a process this user may not read, so an
+// inventory that never saw it looks complete. With hidepid=1 it lists the process
+// and refuses its files. The kernel shows the option in the mount table.
+func procHidden(procRoot string) error {
+	mounts, err := procReadMounts(filepath.Join(procRoot, "self", "mountinfo"))
+	if err != nil {
+		return fmt.Errorf("it is not known whether %s hides processes: %w", procRoot, err)
+	}
+	m, _ := procMountOf(mounts, procRoot)
+	if m.fstype != "proc" {
+		return nil
+	}
+	for _, o := range strings.Split(m.options, ",") {
+		if v, ok := strings.CutPrefix(o, "hidepid="); ok && v != "0" && v != "off" {
+			return fmt.Errorf("%s hides processes (hidepid=%s)", procRoot, v)
+		}
+	}
+	return nil
 }

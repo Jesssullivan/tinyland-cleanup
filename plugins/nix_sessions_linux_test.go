@@ -45,7 +45,7 @@ func TestNixProcMatchesObservedSessionShapes(t *testing.T) {
 		{"claude as a later argument", fakeProc(t, "bash", "bash", "-c", "claude"), false},
 		{"empty comm", fakeProc(t, "", "sleep"), false},
 	} {
-		if got := nixProcMatches(tc.dir, comms); got != tc.want {
+		if got, err := nixProcMatches(tc.dir, comms); err != nil || got != tc.want {
 			t.Errorf("%s: nixProcMatches = %v, want %v", tc.name, got, tc.want)
 		}
 	}

@@ -74,3 +74,16 @@ func TestNixSessionStartTimesSeesThisProcess(t *testing.T) {
 		t.Fatal("the running test binary must be seen as a session")
 	}
 }
+
+func TestDarwinOursByRealEffectiveOrSavedUID(t *testing.T) {
+	for _, tc := range []struct {
+		real, effective, saved uint32
+		want                   bool
+	}{{501, 501, 501, true}, {501, 0, 0, true}, {0, 501, 0, true}, {0, 0, 501, true}, {0, 0, 0, false}, {502, 502, 502, false}} {
+		var kp unix.KinfoProc
+		kp.Eproc.Pcred.P_ruid, kp.Eproc.Ucred.Uid, kp.Eproc.Pcred.P_svuid = tc.real, tc.effective, tc.saved
+		if got := darwinOurs(&kp, 501); got != tc.want {
+			t.Errorf("%+v: %t", tc, got)
+		}
+	}
+}

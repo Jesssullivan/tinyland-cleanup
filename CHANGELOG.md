@@ -4,6 +4,88 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The systemd user manager no longer refuses every Linux inventory
+  (TIN-7495).** 0.5.6 counts a refused descriptor link as an unreadable process.
+  The user manager holds `CAP_WAKE_ALARM`, so the kernel refuses its links to
+  its own user for good, and `bazel_bases`, the Bazel repository contents dedupe
+  and Nix pin expiry removed nothing. Honey's first 0.5.6 cycle refused on
+  December 28, 2026. The manager and its `(sd-pam)` helper now pass in every
+  lane when the system manager's own record of `user@<uid>.service` proves them.
+  A name, a control group or a pid alone proves nothing, and any other
+  unreadable process still refuses. See
+  [Configuration](docs/configuration.md#user-manager-proof).
+
+- **The names `systemd`, `(sd-pam)` and `sd-pam` pass no process by themselves
+  (TIN-7495).** A name list passed any process that took one of them, in every
+  lane. Where the proof cannot be made, the cycle now refuses and names the pid
+  and the reason: `systemctl` is missing, slow twice or fails, its answer is not
+  accepted, systemd is older than 256 or the host has been suspended since it
+  booted. A laptop that sleeps gets nothing from these lanes until it boots
+  again. Two processes that both fit the one helper refuse too.
+
+- **An entry `tailscaled` passes only a process that tailscaled started
+  (TIN-7495).** Its parents must be root processes up to the main process of
+  `tailscaled.service`.
+
+- **A process whose first thread has ended is no longer taken for a zombie
+  (TIN-7495).** The kernel shows it as one (state `Z`, no cwd, descriptors
+  refused) while its other threads run, and a Bazel output base that such a
+  program worked in was removed. Every lane that reads `/proc` now looks at the
+  other threads. When one runs, or cannot be read, the inventory is incomplete
+  and names the pid and the reason. A true zombie still passes. The Nix
+  collector's session check reads the command line through such a thread, and
+  the older Bazel plugin takes such a server for a live one. See
+  [Configuration](docs/configuration.md#processes-whose-first-thread-has-ended).
+
+- **A refusal names the user manager first (TIN-7495).** When the manager or its
+  helper was not proven, other unreadable processes with lower pids could fill
+  the few reasons a refusal shows, and the temp lane and the Nix GC-root check
+  showed one only. That pid and reason now come first in every lane, also when
+  the proof fails after the scan or the scan runs out of time.
+
+- **A setuid program of this user counts as this user's process (TIN-7495).**
+  The inventories read the effective uid only, so `passwd` or `fusermount3` with
+  its cwd in a tree was not seen. The real and saved uid count now, on Linux and
+  for pin expiry and session start times on Darwin. **A desktop needs a
+  list entry first:** `fusermount3` of `xdg-document-portal.service` runs as
+  long as the session and refuses reads. Add the unit to the unit list of each
+  enabled lane (`bazel_bases.uninspectable_ok_units`,
+  `dev_artifacts.temp_uninspectable_ok_units`). The Nix GC-root check reads names
+  only, from `dev_artifacts.temp_uninspectable_ok_comms`.
+
+- **A `/proc` that hides processes refuses (TIN-7495).** With `hidepid` 1, 2 or
+  4 an inventory missed processes of this user or could not read them.
+
+- **A second mount of a root on the host itself is translated (TIN-7495).** A
+  process that used the root through the other mount held nothing.
+
+- **A mount table that opens and then fails a read refuses (TIN-7495).** It
+  counted as a process with no mounts, so a folder that a container had mounted
+  could look idle.
+
+- **A `bazel_bases` dry run and report say when the process inventory was
+  incomplete (TIN-7495).** They listed bases as `delete_output_base` in a state
+  in which an apply cycle refuses and removes nothing. They now keep each base
+  with that reason, and a refused cycle counts no base or byte as eligible.
+
+### Added
+
+- **`agent_session.keep_sandbox_package_links` (TIN-7495).** 0.5.6 no longer
+  counts an npm package's own `.claude` in a Bazel sandbox as session data, so
+  idle output bases that 0.5.5 kept can go. A host that may take no new kind of
+  removal sets this to `true` and keeps them. The default is `false`.
+- **`retention.tmp_agents.keep_fixtures_without_config` (TIN-7495).** 0.5.6
+  lets `retention` remove a stale tree with a `.git` that has no config file, in
+  a numbered pytest run. 0.5.5 kept it. A host that may take no new kind of
+  removal sets this to `true`, and both passes keep it. The default is `false`.
+  See [Configuration](docs/configuration.md#settings-that-keep-what-055-kept).
+- **A refusal shows at the end of its cycle.** One warning,
+  `cleanup cycle refused removals: a process inventory was incomplete`, names
+  each plugin and the pid and reason. The cycle report carries the same in
+  `inventory_refusals`, and `user_manager` says how the manager passed.
+
 ## [0.5.6] - 2026-12-28
 
 ### Fixed

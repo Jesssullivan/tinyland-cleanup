@@ -616,8 +616,11 @@ type BazelBasesConfig struct {
 	MaxDiscoverySeconds int `yaml:"max_discovery_seconds"`
 	// UninspectableOKComms are process names of this user whose fd tables may
 	// be unreadable without making the activity inventory incomplete. A name
-	// is only a claim: a process can set its own. SSH session processes are
-	// proved by their parent chain instead, so they are not listed here.
+	// is only a claim: a process can set its own. So systemd, (sd-pam) and
+	// sd-pam pass nothing by themselves in this or any other name list, and
+	// tailscaled only below its proven root parent (docs/configuration.md,
+	// "User manager proof"). SSH session processes are proved by their parent
+	// chain instead, so they are not listed here.
 	UninspectableOKComms []string `yaml:"uninspectable_ok_comms"`
 	// UninspectableOKUnits are systemd user units (the last segment of
 	// /proc/<pid>/cgroup under this user's manager, matched exactly, as
@@ -907,6 +910,10 @@ type AgentSessionConfig struct {
 	// output roots under CODEX_HOME, R-C620). Nothing else under them is ever
 	// touched, and no other plugin honours them.
 	BazelBaseCarveouts []string `yaml:"bazel_base_carveouts"`
+	// KeepSandboxPackageLinks keeps a tree with an npm package's own .claude
+	// in a Bazel sandbox, as 0.5.5 did. Without it such a folder of links is no
+	// session data (0.5.6). For a host that may not remove such trees yet.
+	KeepSandboxPackageLinks bool `yaml:"keep_sandbox_package_links"`
 }
 
 // ValidatePruneByUse checks podman.prune_by_use. A value other than off,
@@ -1270,8 +1277,10 @@ type DevArtifactsConfig struct {
 	// TempUninspectableOKComms are command names (/proc/<pid>/stat comm) of
 	// this user's processes whose cwd or open files may be unreadable without
 	// making the temp lane's activity inventory incomplete. Any other owned
-	// process that cannot be read still protects every temp root. Zombies are
-	// always ignored. Linux only: Darwin uses lsof, which has no such gap.
+	// process that cannot be read still protects every temp root. A zombie is
+	// ignored once all its threads have ended. The rule for the systemd and
+	// tailscaled names is that of bazel_bases.uninspectable_ok_comms. Linux
+	// only: Darwin uses lsof, which has no such gap.
 	TempUninspectableOKComms []string `yaml:"temp_uninspectable_ok_comms"`
 	// TempUninspectableOKUnits are systemd user units (the last segment of
 	// /proc/<pid>/cgroup under this user's manager, such as
@@ -1619,7 +1628,7 @@ func DefaultConfig() *Config {
 			// The temp lane's reviewed list: same-user processes the kernel
 			// does not let this user inspect (the tailscaled SSH incubator,
 			// the systemd user manager and its (sd-pam) helper). None of
-			// them works inside /dev/shm.
+			// them works inside /dev/shm. Each needs its proof as well.
 			UninspectableOKComms: []string{"tailscaled", "(sd-pam)", "sd-pam", "systemd"},
 		},
 		BazelBases: BazelBasesConfig{
@@ -1721,7 +1730,7 @@ func DefaultConfig() *Config {
 			// Same-user processes the kernel does not let this user inspect:
 			// the tailscaled SSH incubator ("tailscaled be-child ssh"), the
 			// systemd user manager and its (sd-pam) helper. None of them
-			// works inside a temp root.
+			// works inside a temp root. Each needs its proof as well.
 			TempUninspectableOKComms: []string{
 				"tailscaled", "(sd-pam)", "sd-pam", "systemd",
 			},

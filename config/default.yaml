@@ -402,6 +402,7 @@ home_lanes:
 agent_session:
   extra_paths: []           # added to the compiled TIN-5268 deny set
   bazel_base_carveouts: []  # globs under a denied tree whose structural bases bazel_bases alone may remove
+  keep_sandbox_package_links: false  # true: a package's own .claude in a Bazel sandbox keeps its tree, as in 0.5.5
 
 # Bazel output base and cache review settings
 bazel:
@@ -488,6 +489,7 @@ retention:
     # pytest-of-*/pytest-N/ only (TIN-5770 ruling 2026-12-17). Needs max_age
     # of at least 24h. The pressure pass ignores it.
     fixture_repos_with_remote: false
+    keep_fixtures_without_config: false  # true: a .git with no config file keeps its tree, as in 0.5.5
     # Fill-gated pass (A-084, A-095, TIN-5770). Off by default. statfs on
     # each root is read every cycle; at or over used_percent, or under
     # free_space_floor, unheld entries go oldest first until the volume is
@@ -549,9 +551,11 @@ dev_artifacts:
   # its oldest this cycle and the rest later.
   temp_scan_max_roots: 128
   # Same-user processes whose cwd/open files may be unreadable (Linux) without
-  # preserving every temp root: the tailscaled SSH incubator, systemd --user,
-  # (sd-pam). Zombies are always ignored. Any other unreadable process of the
-  # user still preserves every temp root.
+  # preserving every temp root: the tailscaled SSH incubator, below its
+  # proven root parent only. systemd, (sd-pam) and sd-pam pass nothing by name:
+  # those two processes need the system manager's proof (docs/configuration.md).
+  # A zombie is ignored once all its threads have ended. Any other unreadable
+  # process of the user still preserves every temp root.
   temp_uninspectable_ok_comms:
     - tailscaled
     - "(sd-pam)"

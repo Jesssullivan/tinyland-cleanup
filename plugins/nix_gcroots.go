@@ -31,6 +31,7 @@
 package plugins
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -491,12 +492,12 @@ func nixStaleGCRootTargets(roots []nixStaleGCRoot) []CleanupTarget {
 }
 
 // planStaleGCRoots is the non-mutating half: it classifies roots for a plan.
-func (p *NixPlugin) planStaleGCRoots(cfg *config.Config) ([]CleanupTarget, map[string]string, []string) {
+func (p *NixPlugin) planStaleGCRoots(ctx context.Context, cfg *config.Config) ([]CleanupTarget, map[string]string, []string) {
 	metadata := map[string]string{"stale_gc_root_reaping": strconv.FormatBool(cfg.Nix.ReapStaleGCRoots)}
 	if !cfg.Nix.ReapStaleGCRoots {
 		return nil, metadata, nil
 	}
-	roots, err := p.gcRootReaper(cfg).collect(nixStaleGCRootTempDirs(cfg), nixDirenvGCRootStaleAfter(cfg.Nix), nixTempGCRootStaleAfter(cfg.Nix))
+	roots, err := p.gcRootReaper(ctx, cfg).collect(nixStaleGCRootTempDirs(cfg), nixDirenvGCRootStaleAfter(cfg.Nix), nixTempGCRootStaleAfter(cfg.Nix))
 	if err != nil {
 		return nil, metadata, []string{fmt.Sprintf("could not read indirect Nix GC roots: %v", err)}
 	}
@@ -517,11 +518,11 @@ func (p *NixPlugin) planStaleGCRoots(cfg *config.Config) ([]CleanupTarget, map[s
 // unregisters nothing itself, so it is not cleanup work and does not force a
 // GC this cycle. Failure to read the auto directory skips it; GC still runs.
 // Without a candidates file it only reports.
-func (p *NixPlugin) publishStaleGCRootCandidates(cfg *config.Config, logger *slog.Logger) int {
+func (p *NixPlugin) publishStaleGCRootCandidates(ctx context.Context, cfg *config.Config, logger *slog.Logger) int {
 	if !cfg.Nix.ReapStaleGCRoots {
 		return 0
 	}
-	reaper := p.gcRootReaper(cfg)
+	reaper := p.gcRootReaper(ctx, cfg)
 	roots, err := reaper.collect(nixStaleGCRootTempDirs(cfg), nixDirenvGCRootStaleAfter(cfg.Nix), nixTempGCRootStaleAfter(cfg.Nix))
 	if err != nil {
 		logger.Warn("skipping stale Nix GC root candidates; indirect roots are unreadable", "dir", reaper.autoDir, "error", err)
@@ -547,12 +548,22 @@ func (p *NixPlugin) publishStaleGCRootCandidates(cfg *config.Config, logger *slo
 	return n
 }
 
-func (p *NixPlugin) gcRootReaper(cfg *config.Config) nixGCRootReaper {
+func (p *NixPlugin) gcRootReaper(ctx context.Context, cfg *config.Config) nixGCRootReaper {
 	reaper := newNixGCRootReaper(p.clock())
 	reaper.agentPrefixes = cfg.Nix.AgentTreePrefixes
 	reaper.agentIdle = parseNixPolicyDuration(cfg.Nix.AgentTreeIdleAfter, 7*24*time.Hour)
 	okComms := cfg.DevArtifacts.TempUninspectableOKComms
-	reaper.liveCwds = func() ([]string, error) { return nixLiveCwds(okComms) }
+	// One failed inspection keeps every agent tree of this pass. It waits for
+	// its rounds once, not once for each root.
+	var failed error
+	reaper.liveCwds = func() ([]string, error) {
+		if failed != nil {
+			return nil, failed
+		}
+		cwds, err := nixLiveCwds(ctx, okComms, nixStaleGCRootTempDirs(cfg))
+		failed = err
+		return cwds, err
+	}
 	if p.liveCwds != nil {
 		reaper.liveCwds = p.liveCwds
 	}

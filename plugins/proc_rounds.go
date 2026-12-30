@@ -25,13 +25,17 @@ var procRoundDelay = 200 * time.Millisecond
 // up to procReadRounds rounds, for each process inspect could not settle and
 // for every process that appeared since. inspect returns "" once a process is
 // settled (read in full, gone, or excepted) and otherwise why it is not. The
-// result lists, in pid order, the reasons that still stand after the last
-// round. A process counts as gone only when /proc no longer lists it or its
-// files no longer exist: a refused read alone never settles one.
+// result lists, in pid order, the processes and reasons that still stand after
+// the last round. A process counts as gone only when /proc no longer lists it or
+// its files no longer exist: a refused read alone never settles one.
 //
 // Each round lists /proc again, so a child that an exiting process left behind
-// is read too, when there is another round.
-func procRounds(ctx context.Context, procRoot string, inspect func(pid int, dir string) string) ([]string, error) {
+// is read too, when there is another round. A /proc that hides processes is an
+// error (procHidden): what it does not list cannot be missed.
+func procRounds(ctx context.Context, procRoot string, inspect func(pid int, dir string) string) ([]procUnread, error) {
+	if err := procHidden(procRoot); err != nil {
+		return nil, err
+	}
 	settled := map[int]bool{}
 	open := map[int]string{}
 	for round := 0; round < procReadRounds; round++ {
@@ -82,9 +86,28 @@ func procRounds(ctx context.Context, procRoot string, inspect func(pid int, dir 
 		pids = append(pids, pid)
 	}
 	sort.Ints(pids)
-	out := make([]string, 0, len(pids))
+	out := make([]procUnread, 0, len(pids))
 	for _, pid := range pids {
-		out = append(out, open[pid])
+		out = append(out, procUnread{pid, open[pid]})
 	}
 	return out, nil
+}
+
+// procUnread is a process that leaves an inventory incomplete, and why.
+type procUnread struct {
+	pid int
+	why string
+}
+
+// procReasons lists the reasons of unread. Those of the user manager and its
+// helper come first: a refusal shows only the first few, and without the two
+// every cycle on the host refuses (TIN-7495).
+func procReasons(m *procUserManager, unread []procUnread) []string {
+	unread = append([]procUnread(nil), unread...)
+	sort.SliceStable(unread, func(i, j int) bool { return m.rank(unread[i].pid) < m.rank(unread[j].pid) })
+	var out []string
+	for _, u := range unread {
+		out = append(out, u.why)
+	}
+	return out
 }

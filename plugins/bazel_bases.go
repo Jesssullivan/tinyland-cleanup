@@ -178,8 +178,15 @@ type bbActivity struct {
 	skipped []int
 	// pods are the unreadable pod processes whose mounts show what they could
 	// use (procPodReach), and reach the trees they could.
-	pods      []int
-	reach     []bbReach
+	pods  []int
+	reach []bbReach
+	// manager proves the user manager and its helper (Linux; nil elsewhere).
+	manager *procUserManager
+	// here names the folder of a scanned tree behind a path of a second mount on
+	// this host (Linux; nil elsewhere).
+	here func(path string) []string
+	// scope collects refusals for the cycle's report.
+	scope     *RunScope
 	lsofError string
 	// lsofPids are the processes the lsof listing named (its p records).
 	lsofPids map[int]bool
@@ -245,6 +252,17 @@ func (a *bbActivity) index(path, why string, within []string) {
 	}
 }
 
+// indexHere is index for a path of this host, which may lead through a second
+// mount of a tree.
+func (a *bbActivity) indexHere(path, why string, within []string) {
+	a.index(path, why, within)
+	if a.here != nil {
+		for _, p := range a.here(path) {
+			a.index(p, why+", which is "+p+" here", within)
+		}
+	}
+}
+
 // indexer is index bound to the trees of one scan.
 func (a *bbActivity) indexer(within []string) func(path, why string) {
 	return func(path, why string) { a.index(path, why, within) }
@@ -273,9 +291,12 @@ func (a *bbActivity) blockers(target string) []string {
 		}
 		named := false
 		for _, ob := range bbCmdlineOutputBases(p.cmdline) {
-			if r := resolvedOrSelf(ob); r == real || bbUnder(r, real) {
-				named = true
-				break
+			paths := []string{resolvedOrSelf(ob)}
+			if a.here != nil {
+				paths = append(paths, a.here(paths[0])...)
+			}
+			for _, r := range paths {
+				named = named || r == real || bbUnder(r, real)
 			}
 		}
 		if named {
@@ -337,7 +358,15 @@ func (a *bbActivity) proc(pid int) (bbProc, bool) {
 	return bbProc{}, false
 }
 
+// complete returns why the inventory cannot clear a removal, or "". A reason is
+// also noted for the end of the cycle.
 func (a *bbActivity) complete() string {
+	why := a.gap()
+	a.scope.noteRefusal(why)
+	return why
+}
+
+func (a *bbActivity) gap() string {
 	if len(a.incomplete) > 0 {
 		n := len(a.incomplete)
 		if n > 3 {
@@ -465,6 +494,9 @@ type bbRow struct {
 	// deciding this row could not read: the cycle's first and the base's and
 	// sibling's own re-checks. Nothing about what those processes hold is known.
 	InventorySkippedPIDs []int `json:"inventory_skipped_pids,omitempty"`
+	// UserManagerPIDs are the proven user manager and its helper. Nothing about
+	// the files they hold is known either.
+	UserManagerPIDs []int `json:"user_manager_pids,omitempty"`
 
 	lastUse time.Time
 	dev     uint64
@@ -526,17 +558,23 @@ func (c *bbCycle) noteSkipped(pids []int) {
 	c.InventorySkippedPIDs = c.skippedAll[:min(len(c.skippedAll), bbInventorySkippedShown)]
 }
 
-// noteUnread adds one inventory's skipped pids to an eligible row and renders
-// its reason. An unread session may hold a path in the base, so the reason does
-// not claim nothing is open.
-func (r *bbRow) noteUnread(pids []int) {
-	r.InventorySkippedPIDs = bbMergePIDs(r.InventorySkippedPIDs, pids)
-	if len(r.InventorySkippedPIDs) == 0 {
+// noteUnread adds the processes one inventory passed unread to an eligible row
+// and renders its reason. Such a process may hold a path in the base, so the
+// reason does not claim nothing is open.
+func (r *bbRow) noteUnread(a *bbActivity) {
+	r.InventorySkippedPIDs = bbMergePIDs(r.InventorySkippedPIDs, a.skipped)
+	r.UserManagerPIDs = bbMergePIDs(r.UserManagerPIDs, a.manager.pids())
+	if len(r.InventorySkippedPIDs)+len(r.UserManagerPIDs) == 0 {
 		r.Reason = r.idleNote + ", nothing open, lock free"
 		return
 	}
-	r.Reason = fmt.Sprintf("%s, nothing open in any process read, lock free, unread SSH session pids %v",
-		r.idleNote, r.InventorySkippedPIDs)
+	r.Reason = r.idleNote + ", nothing open in any process read, lock free"
+	if len(r.InventorySkippedPIDs) > 0 {
+		r.Reason += fmt.Sprintf(", unread SSH session pids %v", r.InventorySkippedPIDs)
+	}
+	if len(r.UserManagerPIDs) > 0 {
+		r.Reason += fmt.Sprintf(", unread user manager pids %v", r.UserManagerPIDs)
+	}
 }
 
 // bbMergePIDs appends the pids have lacks, keeping first-seen order.
@@ -1100,7 +1138,7 @@ func (p *BazelBasesPlugin) run(ctx context.Context, pol *bbPolicy, apply bool, l
 		}
 		row.Decision = "eligible"
 		row.idleNote = fmt.Sprintf("idle %.1fh > %s, no live server", row.idle.Hours(), window)
-		row.noteUnread(activity.skipped)
+		row.noteUnread(activity)
 	}
 
 	if pol.cfg.OnlyListed != "" {
@@ -1155,13 +1193,24 @@ func (p *BazelBasesPlugin) run(ctx context.Context, pol *bbPolicy, apply bool, l
 		}
 	}
 	bbOrder(eligible, usageByDev)
+
+	// A report and a dry run say what an apply cycle would do, so an incomplete
+	// inventory keeps every base there too, and none counts as eligible
+	// (TIN-7495).
+	if refusal := activity.complete(); refusal != "" {
+		cycle.Refusal = refusal + "; nothing removed"
+		for _, row := range eligible {
+			row.Decision, row.Reason = "keep", cycle.Refusal
+			cycle.KeptOther++
+		}
+		eligible = nil
+	}
 	cycle.Eligible = len(eligible)
 	for _, row := range eligible {
 		cycle.EligibleBytes += row.Bytes + row.SiblingBytes
 	}
-
 	if apply {
-		p.apply(ctx, pol, cycle, eligible, activity, usageByDev, pressureByDev, deadline, opts, logger)
+		p.apply(ctx, pol, cycle, eligible, usageByDev, pressureByDev, deadline, opts, logger)
 	}
 	for dev, pressed := range pressureByDev {
 		if !apply {
@@ -1253,15 +1302,8 @@ func bbOrder(rows []*bbRow, usage map[uint64]bbUsage) {
 }
 
 func (p *BazelBasesPlugin) apply(ctx context.Context, pol *bbPolicy, cycle *bbCycle, eligible []*bbRow,
-	activity *bbActivity, usage map[uint64]bbUsage, pressure map[uint64]bool, deadline time.Time,
+	usage map[uint64]bbUsage, pressure map[uint64]bool, deadline time.Time,
 	opts bbActivityOptions, logger *slog.Logger) {
-	if refusal := activity.complete(); refusal != "" {
-		cycle.Refusal = refusal + "; nothing removed"
-		for _, row := range eligible {
-			row.Decision, row.Reason = "keep", cycle.Refusal
-		}
-		return
-	}
 	if cycle.Refusal != "" {
 		return
 	}
@@ -1318,9 +1360,9 @@ func (p *BazelBasesPlugin) apply(ctx context.Context, pol *bbPolicy, cycle *bbCy
 				continue
 			}
 		}
-		note := func(pids []int) {
-			cycle.noteSkipped(pids)
-			row.noteUnread(pids)
+		note := func(a *bbActivity) {
+			cycle.noteSkipped(a.skipped)
+			row.noteUnread(a)
 		}
 		removed, why := p.removeTree(ctx, pol, row.Path, row.Root, row.Carveout, true, stamp, removalOpts, note)
 		if !removed {
@@ -1409,14 +1451,14 @@ func (p *BazelBasesPlugin) liveReasons(base string, activity *bbActivity) []stri
 }
 
 // removeTree is the rename-recheck-delete sequence for one base or sibling.
-// note receives the skipped pids of each inventory it takes.
+// note receives each inventory it takes.
 func (p *BazelBasesPlugin) removeTree(ctx context.Context, pol *bbPolicy, path, root, carve string, isBase bool,
-	stamp string, opts bbActivityOptions, note func([]int)) (bool, string) {
+	stamp string, opts bbActivityOptions, note func(*bbActivity)) (bool, string) {
 	if why := p.safe(pol, path, root, carve); why != "" {
 		return false, "kept at removal: " + why
 	}
 	act := p.env.activity(ctx, opts)
-	note(act.skipped)
+	note(act)
 	if why := act.complete(); why != "" {
 		return false, "kept at removal: " + why
 	}
@@ -1446,7 +1488,7 @@ func (p *BazelBasesPlugin) removeTree(ctx context.Context, pol *bbPolicy, path, 
 		return false, "kept: rename failed: " + err.Error()
 	}
 	late := p.env.activity(ctx, opts)
-	note(late.skipped)
+	note(late)
 	lateWhy := ""
 	if why := late.complete(); why != "" {
 		lateWhy = why

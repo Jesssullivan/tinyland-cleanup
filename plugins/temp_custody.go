@@ -157,8 +157,8 @@ func inspectTemporaryRootActivity(ctx context.Context, paths []string, home stri
 
 // Linux /proc keeps unrelated inaccessible cluster mounts outside this
 // same-user observation. Permission failures for an owned process remain
-// unknown unless the process is a zombie, its comm is in okComms or its
-// systemd user unit is in okUnits.
+// unknown unless the process is a zombie with no thread left, its comm is in
+// okComms or its systemd user unit is in okUnits.
 func linuxTemporaryRootActivity(ctx context.Context, paths []string, home string, okComms, okUnits []string) (map[string]string, error) {
 	return temporaryRootActivityFromProc(ctx, tempProcRoot, paths, home, okComms, okUnits)
 }
@@ -175,11 +175,14 @@ var (
 // temporaryRootActivityFromProc maps temp roots to the same-user process that
 // holds them through its cwd or an open file. A same-user process whose cwd or
 // open files cannot be read makes the inventory incomplete (the error), which
-// protects every temp root, with four exceptions that leave it complete: a
-// zombie (state Z), which holds no cwd or files; a process whose comm is in
+// protects every temp root. A process is of this user by its real, effective or
+// saved uid (procOurs). Four exceptions leave the inventory complete: a
+// zombie (state Z) of which no thread runs any more (procLiveThread), which
+// holds no cwd or files; a process whose comm is in
 // okComms, a reviewed list of non-dumpable helpers that never work inside a
 // temp root (dev_artifacts.temp_uninspectable_ok_comms; the bazel_bases lane
-// has the same rule as uninspectable_ok_comms); and a process whose cgroup is
+// has the same rule as uninspectable_ok_comms), and for tailscaled only below its
+// proven root parent (procUserManager.lists); and a process whose cgroup is
 // a systemd user unit in okUnits (dev_artifacts.temp_uninspectable_ok_units,
 // see procUserUnit), a reviewed list of services that make themselves
 // non-dumpable and hold nothing in a temp root. The daemon cannot see what
@@ -188,7 +191,9 @@ var (
 // the paths (procPodReach). What such a process does expose is still recorded.
 //
 // A process that could not be read is looked at again a few times before it
-// counts (procRounds).
+// counts (procRounds). The systemd user manager and its helper pass when the
+// system manager's record proves them (procUserManager), never on an entry in
+// okComms. Then a path a unix socket is bound to holds its root too.
 //
 // A root is also held by an environment that names it (retentionEnvVars), by a
 // running process with the pid in its nix-develop-<pid>-<n> name, and by an idle
@@ -198,7 +203,7 @@ var (
 // what its processes use there (procNamespaces).
 func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []string, home string, okComms, okUnits []string) (map[string]string, error) {
 	roots := map[string]string{}
-	ok := procCommSet(okComms)
+	ok := procOKComms(okComms)
 	okUnit := procCommSet(okUnits)
 	scanRoots := canonicalTempScanRoots(paths, home)
 	// Many descriptors name the same file; each distinct path is mapped once
@@ -212,36 +217,30 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 	}
 	ns := newProcNamespaces(proc, scanRoots, hold)
 	var shells []bbProc
+	manager := newProcUserManager(ctx, proc, os.Geteuid())
 	unread, err := procRounds(ctx, proc, func(pid int, process string) string {
 		// A container of any user may have a root mounted.
 		mounts, nsErr := ns.table(pid, process)
-		status, err := os.ReadFile(filepath.Join(process, "status"))
-		if os.IsNotExist(err) {
-			return ""
-		}
+		uid := os.Geteuid()
+		ours, err := procOurs(process, uid)
 		if err != nil {
-			return "process ownership unavailable"
+			return fmt.Sprintf("process ownership unknown: pid %d: %v", pid, err)
 		}
-		uid := -1
-		for _, line := range strings.Split(string(status), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) >= 3 && fields[0] == "Uid:" {
-				uid, err = strconv.Atoi(fields[2])
-				break
-			}
-		}
-		if err != nil || uid < 0 {
-			return "process ownership unknown"
-		}
-		if uid != os.Geteuid() {
+		if !ours {
 			return ""
 		}
 		// uninspectable decides an owned process whose cwd or open files
 		// could not be read: "" leaves the inventory complete.
-		uninspectable := func(what string) string {
+		uninspectable := func(what, left string) string {
 			comm, state := procCommState(process)
-			if state == "Z" || ok[comm] {
+			if state == "Z" {
+				_, left = procLiveThread(process)
+			}
+			if state == "Z" && left == "" || manager.lists(ok, pid, comm) || manager.passes(pid, comm) {
 				return ""
+			}
+			if left != "" {
+				left = ": " + left
 			}
 			unit, known := procUserUnit(process, uid)
 			if known && okUnit[unit] {
@@ -256,9 +255,18 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 			if known {
 				// Named so the operator can review the unit for
 				// temp_uninspectable_ok_units.
-				return fmt.Sprintf("owned process %s unavailable: pid %d (%s) in unit %s", what, pid, comm, unit)
+				return fmt.Sprintf("owned process %s unavailable: pid %d (%s) in unit %s%s%s", what, pid, comm, unit, left, manager.doubt(pid))
 			}
-			return fmt.Sprintf("owned process %s unavailable: pid %d (%s)", what, pid, comm)
+			return fmt.Sprintf("owned process %s unavailable: pid %d (%s)%s%s", what, pid, comm, left, manager.doubt(pid))
+		}
+		// ended decides an owned process whose files are gone or were all read:
+		// its first thread may have ended while another still holds a root.
+		ended := func(what string) string {
+			_, left := procLiveThread(process)
+			if left == "" {
+				return ""
+			}
+			return uninspectable(what, left)
 		}
 		record := func(path, how string) {
 			path = strings.TrimSuffix(path, " (deleted)")
@@ -277,7 +285,8 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 			}
 		}
 		if nsErr != nil {
-			return fmt.Sprintf("mount table of owned process unavailable: pid %d", pid)
+			comm, _ := procCommState(process)
+			return fmt.Sprintf("mount table of owned process unavailable: pid %d (%s): %v", pid, comm, nsErr)
 		}
 		if raw, err := os.ReadFile(filepath.Join(process, "cmdline")); err == nil {
 			cmdline := strings.TrimSpace(strings.ReplaceAll(string(raw), "\x00", " "))
@@ -290,10 +299,10 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 		}
 		cwd, err := tempProcReadlink(filepath.Join(process, "cwd"))
 		if os.IsNotExist(err) {
-			return ""
+			return ended("cwd")
 		} // exited process or kernel thread
 		if err != nil {
-			if why := uninspectable("cwd"); why != "" {
+			if why := uninspectable("cwd", ""); why != "" {
 				return why
 			}
 		} else {
@@ -301,10 +310,10 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 		}
 		fds, err := tempProcReadDir(filepath.Join(process, "fd"))
 		if os.IsNotExist(err) {
-			return ""
+			return ended("open files")
 		}
 		if err != nil {
-			return uninspectable("open files")
+			return uninspectable("open files", "")
 		}
 		for _, fd := range fds {
 			path, err := tempProcReadlink(filepath.Join(process, "fd", fd.Name()))
@@ -312,7 +321,7 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 				continue
 			} // closed after the fd snapshot
 			if err != nil {
-				return uninspectable("file identity")
+				return uninspectable("file identity", "")
 			}
 			if filepath.IsAbs(path) {
 				record(path, "cwd/open file")
@@ -320,10 +329,10 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 		}
 		environ, err := os.ReadFile(filepath.Join(process, "environ"))
 		if os.IsNotExist(err) {
-			return ""
+			return ended("environment")
 		}
 		if err != nil {
-			return uninspectable("environment")
+			return uninspectable("environment", "")
 		}
 		for _, entry := range strings.Split(string(environ), "\x00") {
 			name, value, _ := strings.Cut(entry, "=")
@@ -331,13 +340,34 @@ func temporaryRootActivityFromProc(ctx context.Context, proc string, paths []str
 				record(value, name)
 			}
 		}
-		return ""
+		return ended("cwd and open files")
 	})
 	if err != nil {
+		if why := procReasons(manager, manager.unproven()); len(why) > 0 {
+			err = fmt.Errorf("%s; %w", why[0], err)
+		}
 		return roots, err
 	}
-	if len(unread) > 0 {
-		return roots, errors.New(unread[0])
+	var table []byte
+	var tableErr error
+	if manager.count() > 0 {
+		table, tableErr = os.ReadFile(filepath.Join(proc, "net", "unix"))
+	}
+	// Asked after the table is read, and also beside another refusal, which
+	// would hide that of the manager.
+	if why := procReasons(manager, append(manager.settle(), unread...)); len(why) > 0 {
+		return roots, errors.New(why[0])
+	}
+	if manager.count() > 0 {
+		if tableErr != nil {
+			return roots, fmt.Errorf("unix socket table unreadable: %w", tableErr)
+		}
+		for _, path := range boundSocketPaths(string(table)) {
+			for _, p := range append(ns.here(path), path) {
+				hold(p, "unix socket "+path)
+			}
+		}
+		runScopeFrom(ctx).noteUserManager(manager.note())
 	}
 	return roots, holdShellRoots(roots, shells, scanRoots)
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -38,6 +39,35 @@ func addStatusProc(tree *fakeProcTree, pid, ppid int, comm string, uids ...int) 
 		}
 	}
 	return d
+}
+
+func TestProcOursByRealEffectiveOrSavedUID(t *testing.T) {
+	tree := newFakeProcTree(t)
+	for i, tc := range []struct {
+		uids string
+		want string // "yes", "no" or part of the error
+	}{
+		{"1000\t1000\t1000\t1000", "yes"}, {"1000\t0\t0\t0", "yes"}, {"0\t1000\t0\t0", "yes"}, {"0\t0\t1000\t0", "yes"},
+		{"0\t0\t0\t1000", "no"}, {"0\t0\t0\t0", "no"}, {"10000\t10000\t10000\t10000", "no"},
+		{"1000", "names no owner"}, {"", "names no owner"}, {"1000\tx\t0\t0", "has uid"},
+	} {
+		d := tree.add(100+i, 1000, "passwd", "S", "")
+		if err := os.WriteFile(filepath.Join(d, "status"), []byte("Name:\tpasswd\nUid:\t"+tc.uids+"\nGid:\t1\t1\t1\t1\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		ours, err := procOurs(d, 1000)
+		switch {
+		case tc.want == "yes" || tc.want == "no":
+			if err != nil || ours != (tc.want == "yes") {
+				t.Errorf("uids %q: %t %v, want %s", tc.uids, ours, err, tc.want)
+			}
+		case err == nil || !strings.Contains(err.Error(), tc.want):
+			t.Errorf("uids %q: %v, want an error with %q", tc.uids, err, tc.want)
+		}
+	}
+	if ours, err := procOurs(filepath.Join(tree.dir, "999"), 1000); ours || err != nil {
+		t.Errorf("a process that is gone: %t %v", ours, err)
+	}
 }
 
 // addSSHDChain adds the chain measured on honey on 2026-11-07: systemd, the

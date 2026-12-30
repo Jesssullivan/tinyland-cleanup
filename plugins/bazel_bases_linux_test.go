@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/Jesssullivan/tinyland-cleanup/config"
 )
@@ -61,6 +64,14 @@ func TestBBHelperProcess(t *testing.T) {
 	case "cwd":
 		if err := os.Chdir(path); err != nil {
 			os.Exit(2)
+		}
+	case "hidden":
+		// Takes the name in path and makes its /proc links unreadable.
+		if err := os.WriteFile("/proc/self/comm", []byte(path), 0); err != nil {
+			os.Exit(2)
+		}
+		if err := unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0); err != nil {
+			os.Exit(3)
 		}
 	case "server":
 		// argv carries --output_base=<base> after "--", like a Bazel server.
@@ -550,6 +561,109 @@ func TestBazelBasesRemovalRecheckKeepsTheRule(t *testing.T) {
 			r := bbRowFor(t, cycle, base)
 			if !strings.Contains(r.Reason, "pid 6000") || !strings.Contains(r.Reason, tc.wantReason) {
 				t.Fatalf("reason: %s", r.Reason)
+			}
+		})
+	}
+}
+
+// heldBySomeone is Bazel's lock as the reaper holds it while another process
+// asks for it too.
+type heldBySomeone struct{ bbNoLock }
+
+func (heldBySomeone) Recheck() string { return "pid 4242 waits for the lock" }
+
+// The first look is as old as the cycle. Each sign of use is read again before
+// the rename, and each decides alone: none of the others shows it here, and the
+// base is never renamed for it. The lock is asked once more after the rename.
+func TestBazelBasesReadsEachSignAgainAtRemoval(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(f *bbFixture, base string, act *bbActivity) // before the second inventory answers
+		want   string
+	}{
+		"a server's pid file": {func(f *bbFixture, base string, act *bbActivity) {
+			pidFile := filepath.Join(base, "server", "server.pid.txt")
+			if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())), 0o644); err != nil {
+				f.t.Fatal(err)
+			}
+			act.procs = append(act.procs, bbProc{pid: os.Getpid()})
+		}, "live at removal: server pid "},
+		"the lock": {func(f *bbFixture, base string, act *bbActivity) {
+			f.plugin.env.lockHolder = func(string) (string, error) { return "the table shows a holder", nil }
+		}, "live at removal: the table shows a holder"},
+		"an unknown lock": {func(f *bbFixture, base string, act *bbActivity) {
+			f.plugin.env.lockHolder = func(string) (string, error) { return "", errors.New("no table") }
+		}, "live at removal: lock state unknown: no table"},
+		"an open file": {func(f *bbFixture, base string, act *bbActivity) {
+			act.index(filepath.Join(base, "command.log"), "pid 4242 holds command.log", nil)
+		}, "live at removal: pid 4242 holds command.log"},
+		"the lock after the rename": {func(f *bbFixture, base string, act *bbActivity) {
+			f.plugin.env.takeLock = func(string) (bbHeldLock, string, error) { return heldBySomeone{}, "", nil }
+		}, "right after the rename (pid 4242 waits for the lock); renamed back"},
+		"nothing": {func(*bbFixture, string, *bbActivity) {}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBBFixture(t)
+			f.plugin.env.lockHolder = func(string) (string, error) { return "", nil }
+			f.plugin.env.takeLock = func(string) (bbHeldLock, string, error) { return bbNoLock{}, "", nil }
+			base := filepath.Join(f.root, "a", "out")
+			bbMakeBase(t, base, 4096, 30*time.Hour)
+			calls := 0
+			f.plugin.env.activity = func(context.Context, bbActivityOptions) *bbActivity {
+				act := newBBActivity()
+				if calls++; calls == 2 {
+					tc.change(f, base, act)
+				}
+				return act
+			}
+			cycle := f.run()
+			if bbExists(base) != (tc.want != "") {
+				t.Fatalf("base kept %t: %v", bbExists(base), bbRowPaths(cycle))
+			}
+			if r := bbRowFor(t, cycle, base); !strings.Contains(r.Reason, tc.want) {
+				t.Fatalf("reason %q, want %q", r.Reason, tc.want)
+			}
+		})
+	}
+}
+
+// A base renamed aside by a run that did not finish goes only on an inventory
+// that is complete and shows no use of it.
+func TestBazelBasesLeftoverAsideNeedsACompleteInventory(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(f *bbFixture, aside string, act *bbActivity)
+		stays  bool
+	}{
+		"idle": {func(*bbFixture, string, *bbActivity) {}, false},
+		"an incomplete inventory": {func(_ *bbFixture, _ string, act *bbActivity) {
+			act.incomplete = append(act.incomplete, "pid 5000 (sleeper) fd unreadable")
+		}, true},
+		"an open file": {func(_ *bbFixture, aside string, act *bbActivity) {
+			act.index(filepath.Join(aside, "command.log"), "pid 4242 holds command.log", nil)
+		}, true},
+		"a held lock": {func(f *bbFixture, _ string, _ *bbActivity) {
+			f.plugin.env.lockHolder = func(string) (string, error) { return "held", nil }
+		}, true},
+		"an unknown lock": {func(f *bbFixture, _ string, _ *bbActivity) {
+			f.plugin.env.lockHolder = func(string) (string, error) { return "", errors.New("no table") }
+		}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newBBFixture(t)
+			f.plugin.env.lockHolder = func(string) (string, error) { return "", nil }
+			aside := filepath.Join(f.root, "b", ".out"+bbAsideTag+"20261101T000000Z")
+			bbMkdir(t, aside)
+			bbWrite(t, filepath.Join(aside, "lock"), 0)
+			calls := 0
+			f.plugin.env.activity = func(context.Context, bbActivityOptions) *bbActivity {
+				act := newBBActivity()
+				if calls++; calls == 2 {
+					tc.change(f, aside, act)
+				}
+				return act
+			}
+			f.run()
+			if calls != 2 || bbExists(aside) != tc.stays {
+				t.Fatalf("%d inventories, aside left %t", calls, bbExists(aside))
 			}
 		})
 	}

@@ -73,6 +73,12 @@ func TestSandboxPackageCopyIsNoSession(t *testing.T) {
 			if got := isAgentSessionDir(filepath.Join(pkg, ".claude")); got != tc.session {
 				t.Fatalf("isAgentSessionDir = %t, want %t", got, tc.session)
 			}
+			// agent_session.keep_sandbox_package_links keeps every such tree.
+			KeepSandboxPackageLinks(true)
+			defer KeepSandboxPackageLinks(false)
+			if !isAgentSessionDir(filepath.Join(pkg, ".claude")) {
+				t.Fatal("the setting did not keep it")
+			}
 		})
 	}
 }

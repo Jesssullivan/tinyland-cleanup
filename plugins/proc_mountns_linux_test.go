@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -23,6 +24,12 @@ func (f *podFixture) container(uid int, cwd, environ string, mounts ...string) s
 	f.write("6161/environ", environ)
 	f.write("6161/mountinfo", strings.Join(mounts, ""))
 	return d
+}
+
+// again mounts the scanned tree a second time on this host, at /mnt/again.
+func (f *podFixture) again(more ...string) {
+	f.write("self/mountinfo", f.disk("20", "/", "/")+"21 20 0:24 / /proc rw - proc proc rw\n"+
+		f.disk("22", f.tree, "/mnt/again")+strings.Join(more, ""))
 }
 
 func (f *podFixture) disk(id, root, at string) string {
@@ -59,6 +66,37 @@ func TestContainerHoldsTheFolderBehindItsMount(t *testing.T) {
 		"a bind mount on the host": {add: func(f *podFixture) {
 			f.write("self/mountinfo", "20 1 "+f.dev+" / / rw - xfs /dev/disk rw\n21 20 0:24 / /proc rw - proc proc rw\n"+f.disk("22", f.tree+"/a", "/mnt/x"))
 		}, a: true},
+		"the tree again on this host, cwd in a folder": {add: func(f *podFixture) {
+			f.again()
+			f.container(uid, "/mnt/again/b", "", f.disk("20", "/", "/"))
+		}, b: true},
+		"the tree again on this host, a deleted cwd": {add: func(f *podFixture) {
+			f.again()
+			f.container(uid, "/mnt/again/b (deleted)", "", f.disk("20", "/", "/"))
+		}, b: true},
+		"the tree again on this host, TMPDIR in one": {add: func(f *podFixture) {
+			f.again()
+			f.container(uid, "/", "TMPDIR=/mnt/again/b\x00", f.disk("20", "/", "/"))
+		}, b: true},
+		"the tree again on this host, a file open": {add: func(f *podFixture) {
+			f.again()
+			d := f.container(uid, "/", "", f.disk("20", "/", "/"))
+			if err := os.Symlink("/mnt/again/a/x", filepath.Join(d, "fd", "3")); err != nil {
+				f.t.Fatal(err)
+			}
+		}, a: true},
+		"the disk again on this host, cwd in a folder": {add: func(f *podFixture) {
+			f.again(f.disk("23", "/", "/mnt/disk"))
+			f.container(uid, "/mnt/disk"+f.tree+"/a", "", f.disk("20", "/", "/"))
+		}, a: true},
+		"another disk below the second mount": {add: func(f *podFixture) {
+			f.again("24 22 0:88 / /mnt/again/b rw - tmpfs tmpfs rw\n")
+			f.container(uid, "/mnt/again/b", "", f.disk("20", "/", "/"))
+		}},
+		"the tree again on this host, nothing used": {add: func(f *podFixture) {
+			f.again()
+			f.container(uid, "/mnt/again", "", f.disk("20", "/", "/"))
+		}},
 		"a process of this namespace": {add: func(f *podFixture) { f.container(uid, f.tree+"/a", "", f.disk("20", "/", "/")) }, a: true},
 		"a TMPDIR through a link": {add: func(f *podFixture) {
 			link := filepath.Join(f.t.TempDir(), "agents")
@@ -95,6 +133,40 @@ func TestContainerHoldsTheFolderBehindItsMount(t *testing.T) {
 	}
 }
 
+// The same for what names a path without a process: a bound socket, and a Bazel
+// server's --output_base. And for the cwd the GC-root lane reads.
+func TestASecondMountOnThisHostIsTranslatedEverywhere(t *testing.T) {
+	f := newPodFixture(t)
+	if err := os.RemoveAll(f.dir); err != nil {
+		t.Fatal(err)
+	}
+	f.again()
+	f.container(os.Geteuid(), "/mnt/again/a", "", f.disk("20", "/", "/"))
+	a := f.scan()
+	bbIndexBoundSockets(a, "Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 10000 1 1 99 /mnt/again/b/s.sock\n", []string{f.tree})
+	if got := a.blockers(filepath.Join(f.tree, "b")); len(got) == 0 {
+		t.Error("the folder of a bound socket is not held")
+	}
+	b := f.scan()
+	indexSocketListenerTable(b, "Num RefCount Protocol Flags Type St Inode Path\n0: 2 0 10000 1 1 99 /mnt/again/b/s.sock\n", []string{f.tree})
+	if got := b.blockers(filepath.Join(f.tree, "b")); len(got) == 0 {
+		t.Error("retention: the folder of a listening socket is not held")
+	}
+
+	f.write("6161/cmdline", "bazel(b)\x00--output_base=/mnt/again/b\x00")
+	if got := f.scan().blockers(filepath.Join(f.tree, "b")); len(got) == 0 {
+		t.Error("the folder of a server's --output_base is not held")
+	}
+
+	previous := tempProcRoot
+	tempProcRoot = f.proc
+	t.Cleanup(func() { tempProcRoot = previous })
+	cwds, err := nixLiveCwds(context.Background(), nil, []string{f.tree})
+	if err != nil || !slices.Contains(cwds, filepath.Join(f.tree, "a")) {
+		t.Errorf("GC-root lane: %v %v", cwds, err)
+	}
+}
+
 // The mount table of a process of this user that cannot be read is not a
 // process with no mounts.
 func TestUnreadableMountTableIsIncomplete(t *testing.T) {
@@ -114,6 +186,12 @@ func TestUnreadableMountTableIsIncomplete(t *testing.T) {
 	}
 	if _, err := temporaryRootActivityFromProc(context.Background(), f.proc, []string{f.tree}, "/home/x", nil, nil); err == nil {
 		t.Fatal("the temp lane passed it")
+	}
+	previous := tempProcRoot
+	tempProcRoot = f.proc
+	t.Cleanup(func() { tempProcRoot = previous })
+	if _, err := nixLiveCwds(context.Background(), nil, []string{f.tree}); err == nil || !strings.Contains(err.Error(), "cannot read the mount table of pid 6161") {
+		t.Fatalf("GC-root lane: %v", err)
 	}
 }
 

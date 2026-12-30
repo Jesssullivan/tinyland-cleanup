@@ -1,12 +1,35 @@
 package plugins
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 )
+
+// The names of the systemd user manager and its helper. Lists also spell the
+// helper sd-pam, which no process of systemd is called.
+const (
+	procUserManagerName  = "systemd"
+	procUserHelperName   = "(sd-pam)"
+	procUserHelperListed = "sd-pam"
+)
+
+// procUserManagerNames are the names that pass a process on proof only.
+var procUserManagerNames = map[string]bool{procUserManagerName: true, procUserHelperName: true, procUserHelperListed: true}
+
+// procTailscaledName is the name of tailscaled's SSH process of a session. A
+// list entry with it counts only for a process tailscaled started
+// (procUserManager.lists).
+const procTailscaledName = "tailscaled"
+
+// procStatFile reads a stat file. Tests replace it to change a name between two
+// reads.
+var procStatFile = os.ReadFile
 
 // procCommState reads the command name and state letter from <dir>/stat
 // (dir is /proc/<pid> or a fixture). The command name is the text between
@@ -14,7 +37,7 @@ import (
 // unreadable or malformed stat returns empty strings, which no
 // uninspectable-ok list matches.
 func procCommState(dir string) (comm, state string) {
-	raw, err := os.ReadFile(filepath.Join(dir, "stat"))
+	raw, err := procStatFile(filepath.Join(dir, "stat"))
 	if err != nil {
 		return "", ""
 	}
@@ -29,7 +52,109 @@ func procCommState(dir string) (comm, state string) {
 	return s[open+1 : close], state
 }
 
-// procCommSet indexes an uninspectable-ok comm list for lookup.
+// procThreadStat is what <dir>/stat says about one thread. The stat file of a
+// process is that of its first thread, but for the number of threads.
+type procThreadStat struct {
+	state   string
+	exiting bool // the thread has begun to end and may hold nothing any more
+	threads int  // threads of the process that are not yet removed, 0 if not given
+}
+
+func (s procThreadStat) ended() bool { return s.state == "Z" || strings.EqualFold(s.state, "X") }
+
+func procReadThreadStat(dir string) (procThreadStat, error) {
+	raw, err := procStatFile(filepath.Join(dir, "stat"))
+	if err != nil {
+		return procThreadStat{}, err
+	}
+	fields := strings.Fields(string(raw)[strings.LastIndexByte(string(raw), ')')+1:])
+	if !strings.Contains(string(raw), ")") || len(fields) == 0 {
+		return procThreadStat{}, errors.New("its stat file has no state")
+	}
+	st := procThreadStat{state: fields[0]}
+	if len(fields) > 6 { // field 9, flags; PF_EXITING is 4
+		flags, _ := strconv.ParseUint(fields[6], 10, 64)
+		st.exiting = flags&4 != 0
+	}
+	if len(fields) > 17 { // field 20, num_threads
+		st.threads, _ = strconv.Atoi(fields[17])
+	}
+	return st, nil
+}
+
+// procLiveThreadTries is how often the threads of a process are listed again
+// when one ended during the read.
+const procLiveThreadTries = 3
+
+// procLiveThread looks for what a process whose first thread has ended still
+// has. The kernel shows such a process as a zombie (state Z), with no cwd, no
+// descriptors to read and an empty command line, for as long as any other thread
+// runs, and that thread holds everything the process held.
+//
+// why is "" when the first thread in dir (/proc/<pid>) still runs, when the
+// process is gone and when all its threads have ended: a true zombie holds
+// nothing. Otherwise why says what keeps the process from being settled, and
+// thread is the folder of a thread that runs, when one is known.
+func procLiveThread(dir string) (thread, why string) {
+	first, err := procReadThreadStat(dir)
+	if procGone(err) {
+		return "", ""
+	}
+	if err != nil {
+		return "", "its state cannot be read: " + err.Error()
+	}
+	if !first.ended() && !first.exiting {
+		return "", ""
+	}
+	for try := 0; try < procLiveThreadTries; try++ {
+		tasks, err := tempProcReadDir(filepath.Join(dir, "task"))
+		if procGone(err) {
+			return "", ""
+		}
+		if err != nil {
+			return "", "its first thread has ended and its threads cannot be listed: " + err.Error()
+		}
+		left := false // a thread ended between the listing and its read
+		for _, task := range tasks {
+			if task.Name() == filepath.Base(dir) {
+				continue
+			}
+			one := filepath.Join(dir, "task", task.Name())
+			st, err := procReadThreadStat(one)
+			switch {
+			case procGone(err):
+				left = true
+			case err != nil:
+				return "", fmt.Sprintf("its first thread has ended and the state of thread %s cannot be read: %v", task.Name(), err)
+			case !st.ended():
+				return one, fmt.Sprintf("its first thread has ended and thread %s still runs", task.Name())
+			}
+		}
+		// The kernel can cut a listing short when a thread ends meanwhile, so
+		// the count is compared too.
+		now, err := procReadThreadStat(dir)
+		if procGone(err) {
+			return "", ""
+		}
+		if err == nil && !left && now.threads <= len(tasks) {
+			return "", ""
+		}
+	}
+	return "", "its first thread has ended and its other threads changed while they were read"
+}
+
+// procOKComms indexes an uninspectable-ok comm list for lookup. The names of the
+// user manager and its helper are left out, whatever the list says: any process
+// can take them, so only procUserManager passes such a process (TIN-7495).
+func procOKComms(comms []string) map[string]bool {
+	set := procCommSet(comms)
+	for name := range procUserManagerNames {
+		delete(set, name)
+	}
+	return set
+}
+
+// procCommSet indexes a list of names for lookup.
 func procCommSet(comms []string) map[string]bool {
 	set := make(map[string]bool, len(comms))
 	for _, c := range comms {
@@ -60,6 +185,46 @@ func (s procStatus) allUIDs(uid int) bool {
 		}
 	}
 	return true
+}
+
+// procOurs reports whether the process in dir is one of uid by its real,
+// effective or saved uid. A setuid program that this user started keeps the real
+// one, and the owner of /proc/<pid> is the effective one only. passwd with its
+// cwd in a tree was no process of ours for that reason (TIN-7495). A process that
+// is gone is not ours. An error means its owner is not known.
+func procOurs(dir string, uid int) (bool, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, "status"))
+	if procGone(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		value, ok := strings.CutPrefix(line, "Uid:")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(value)
+		if len(fields) < 3 {
+			break
+		}
+		ours := false
+		for _, field := range fields[:3] {
+			n, err := strconv.Atoi(field)
+			if err != nil {
+				return false, fmt.Errorf("its status has uid %q", field)
+			}
+			ours = ours || n == uid
+		}
+		return ours, nil
+	}
+	return false, errors.New("its status names no owner")
+}
+
+// procGone reports an error the kernel gives for a process that has exited.
+func procGone(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 // procReadStatus reads <dir>/status. The kernel escapes newlines in Name, so a
@@ -154,6 +319,20 @@ func procIsSSHDSessionChild(procRoot string, pid, uid int) bool {
 		ancestor = st.ppid
 	}
 	return false
+}
+
+// boundSocketPaths lists the paths unix sockets are bound to, listening or not,
+// from /proc/net/unix text.
+func boundSocketPaths(text string) []string {
+	var paths []string
+	for i, line := range strings.Split(text, "\n") {
+		f := strings.Fields(line)
+		if i == 0 || len(f) < 8 || !strings.HasPrefix(f[7], "/") {
+			continue
+		}
+		paths = append(paths, strings.Join(f[7:], " "))
+	}
+	return paths
 }
 
 // procUserUnit names the systemd user unit whose cgroup holds the process in

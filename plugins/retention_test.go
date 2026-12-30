@@ -958,6 +958,42 @@ func TestRetentionFixtureConfigMissingOrPresent(t *testing.T) {
 	}
 }
 
+// keep_fixtures_without_config keeps each tree with a .git that has no config
+// file, as 0.5.5 did, in the age pass and the pressure pass. A fixture with a
+// config goes as before, and so does everything when the setting is off.
+func TestRetentionKeepFixturesWithoutConfig(t *testing.T) {
+	if config.DefaultConfig().Retention.TmpAgents.KeepFixturesWithoutConfig {
+		t.Fatal("the setting must be off by default")
+	}
+	const inRun = "pytest-of-x/pytest-3/t0/child"
+	for _, keep := range []bool{false, true} {
+		for _, remotes := range []bool{false, true} {
+			f := newRetFixture(t)
+			f.cfg.Retention.TmpAgents.Delete = true
+			f.cfg.Retention.TmpAgents.FixtureReposWithRemote = remotes
+			f.cfg.Retention.TmpAgents.KeepFixturesWithoutConfig = keep
+			without, _ := f.fakeRepo("nix-shell.without", inRun, "")
+			with, _ := f.fakeRepo("nix-shell.with", inRun, "[core]\n\tbare = false\n")
+			if tg := retTarget(t, f.plan(), without); tg.Protected != keep || keep && !strings.Contains(tg.Reason, "config missing (keep_fixtures_without_config)") {
+				t.Fatalf("keep=%t remotes=%t: %+v", keep, remotes, tg)
+			}
+			f.cleanup()
+			if pathExists(without) != keep || pathExists(with) {
+				t.Fatalf("keep=%t remotes=%t: without config present=%t, with config present=%t", keep, remotes, pathExists(without), pathExists(with))
+			}
+		}
+		p := newPressureFixture(t)
+		p.cfg.Retention.TmpAgents.KeepFixturesWithoutConfig = keep
+		p.fakeRepo("nix-shell.without", inRun, "")
+		p.run()
+		if keep {
+			p.want()
+		} else {
+			p.want("nix-shell.without")
+		}
+	}
+}
+
 // A repository that Git made keeps its tree when its config is gone, whatever
 // its kind and ref format. None of them needs to show a remote.
 func TestRetentionKeepsARealRepositoryThatLostItsConfig(t *testing.T) {
